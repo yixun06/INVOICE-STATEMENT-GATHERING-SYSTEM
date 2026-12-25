@@ -40,6 +40,7 @@ from src.invoice_app.repositories.shopee_full_order_current_repository import (
     _serialize_item,
     _serialize_order,
     deserialize_full_order_current_snapshot,
+    shipment_stage,
 )
 from src.invoice_app.services.product_summary_identity import (
     product_summary_group_key,
@@ -114,6 +115,7 @@ class CommittedReportingItem:
     order_created_date: date | None = None
     amount: Decimal | None = None
     resolve_sku: str | None = None
+    full_order_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -480,6 +482,23 @@ def build_cross_platform_product_summary(
     )
 
 
+def pos_export_summary(summary: CrossPlatformProductSummary) -> CrossPlatformProductSummary:
+    """Only proven shipment statuses may drive POS sales / stock deductions.
+
+    Keep the historic reporting read model unchanged. Reaggregate only when a
+    selected Full Order is excluded, preserving exact money and quantities.
+    Legacy canonical rows are not Full Order facts; live POS readers always
+    supply a Full Order status.
+    """
+    eligible = tuple(
+        item for item in summary.source_items
+        if item.full_order_status is None or shipment_stage(item.full_order_status)
+    )
+    if eligible == summary.source_items:
+        return summary
+    return replace(summary, source_items=eligible, product_rows=_aggregate_product_rows(eligible))
+
+
 def _reporting_item(
     item: CanonicalInvoiceItem, order: CanonicalInvoiceOrder
 ) -> CommittedReportingItem:
@@ -834,6 +853,7 @@ def _full_order_current_reporting_items_from_snapshot(
                 order_created_date=order.order_created_date,
                 amount=subtotal,
                 resolve_sku=_text(item.resolve_sku) or None,
+                full_order_status=order.order_status,
             )
         )
     return tuple(eligible)

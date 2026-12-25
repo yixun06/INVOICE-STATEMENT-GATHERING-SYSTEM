@@ -172,6 +172,7 @@ def _render_synthetic_summary():
             nav="000123", description=sku, variation="", quantity=2,
             unit_price=Decimal("5.00"), line_subtotal=Decimal("9.00"),
             promotion_group_id=None, promotion_label=None, source_group_total=None,
+            full_order_status=st.session_state.get("fixture_statuses", {}).get(sku),
         )
         for platform, currency, sku, created, payout in facts
         if sku not in st.session_state.get("removed_skus", ())
@@ -447,3 +448,33 @@ def test_consolidated_summary_sg_loader_uses_only_the_sg_market_context(monkeypa
     )
     assert contexts == [SHOPEE_SG, SHOPEE_SG]
     assert calls == ["order_created", "payout"]
+
+
+def test_pos_gate_warns_and_uses_identical_table_json_pdf_rows(summary_app, monkeypatch):
+    from src.invoice_app.ui import cross_platform_product_summary as ui
+
+    app = summary_app
+    app.session_state["fixture_statuses"] = {
+        "SYNTH-START": "Shipped", "SYNTH-END": "To Pay",
+    }
+    calls = {}
+    def capture(key, exporter):
+        def wrap(summary):
+            data = exporter(summary)
+            calls[key] = data
+            return data
+        return wrap
+    monkeypatch.setattr(ui, "export_cross_platform_compact_barcode_json",
+                        capture("json", ui.export_cross_platform_compact_barcode_json))
+    monkeypatch.setattr(ui, "export_cross_platform_compact_barcode_pdf",
+                        capture("pdf", ui.export_cross_platform_compact_barcode_pdf))
+    app.date_input[0].set_value((date(2026, 12, 31), date(2027, 1, 2))).run()
+    assert app.exception == []
+    assert "PRIVATE-ORDER-SYNTH-END (To Pay)" in app.warning[0].value
+    assert app.dataframe[0].value["SKU Code"].tolist() == ["SYNTH-START"]
+    assert {m.label: m.value for m in app.metric}["Total Amount"] == "RM 9.00"
+    payload = json.loads(calls["json"])
+    assert [row["seller_sku"] for row in payload["rows"]] == ["SYNTH-START"]
+    assert payload["rows"][0]["amount"] == "9.00"
+    pdf_text = " ".join(page.extract_text() for page in PdfReader(BytesIO(calls["pdf"])).pages)
+    assert "SYNTH-START" in pdf_text and "SYNTH-END" not in pdf_text

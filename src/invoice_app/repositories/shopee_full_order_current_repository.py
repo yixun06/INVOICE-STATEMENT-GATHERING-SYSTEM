@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -18,6 +19,7 @@ from src.invoice_app.services.application_commit_lock import (
     ApplicationCommitLock,
 )
 from src.invoice_app.services.market_context import MarketKey
+from src.invoice_app.services.resolve_sku import ResolveSkuParseStatus, parse_resolve_sku
 from src.invoice_app.services.shopee_full_order_adapter import (
     FullOrderCurrentBatch,
     FullOrderCurrentItem,
@@ -307,6 +309,52 @@ def _order_status_key(value: str) -> str:
     return status
 
 
+def shipment_stage(value: str) -> int:
+    """One shared positive shipment predicate for sync and POS export."""
+    return _SHIPPED_STAGE.get(_order_status_key(value), 0)
+
+
+_PRE_SHIPMENT_STATUSES = frozenset({"to ship", "cancelled", "canceled"})
+
+
+def _item_product_identity(item: FullOrderCurrentItem) -> tuple[str, ...]:
+    """Never treat the mutable workbook line index as a product identity."""
+    return tuple(value.strip() for value in (
+        item.source_parent_sku, item.source_seller_sku, item.resolved_seller_sku,
+        item.nav, item.product_name, item.variation,
+    ))
+
+
+def _my_pre_shipment_mappings(
+    stored_items: Sequence[FullOrderCurrentItem],
+    raw_incoming_items: Sequence[FullOrderCurrentItem],
+) -> tuple[tuple[FullOrderCurrentItem, ...], tuple[str, ...]]:
+    """Keep an old mapping only when the actual product identity matches."""
+    by_identity = defaultdict(set)
+    by_index = {item.item_index: item for item in stored_items}
+    for item in stored_items:
+        by_identity[_item_product_identity(item)].add(item.resolve_sku)
+    result = []
+    reasons = []
+    for item in raw_incoming_items:
+        identity = _item_product_identity(item)
+        old_mappings = by_identity.get(identity, set())
+        if len(old_mappings) == 1:
+            item = replace(item, resolve_sku=next(iter(old_mappings)))
+        elif len(old_mappings) > 1:
+            reasons.append(f"Item {item.item_index}: stored product identity has conflicting POS mappings; review required.")
+        elif item.item_index in by_index:
+            # An old line was replaced by another product. A validated current
+            # Listing mapping is required; never inherit the previous barcode.
+            components = parse_resolve_sku(item.resolve_sku)
+            if (not components or item.resolve_sku_warning or any(
+                component.status is ResolveSkuParseStatus.REVIEW_REQUIRED for component in components
+            )):
+                reasons.append(f"Item {item.item_index}: product identity changed without a confirmed current Listing POS mapping; review required.")
+        result.append(replace(item, resolve_sku_warning=None))
+    return tuple(result), tuple(reasons)
+
+
 def _plan_sync(
     batch: FullOrderCurrentBatch, before: FullOrderCurrentSnapshot, *, missing_only: bool = False
 ) -> tuple[FullOrderSyncResult, FullOrderCurrentSnapshot]:
@@ -338,26 +386,28 @@ def _plan_sync(
         )
         incoming_status = _order_status_key(order.order_status)
         reasons = ()
-        if existing is None:
-            status = FullOrderSyncStatus.NEW
-        elif (current_stage := _SHIPPED_STAGE.get(_order_status_key(existing.order_status))):
+        if existing is not None and (current_stage := shipment_stage(existing.order_status)):
             status, reasons = _review_shipped_order(
                 existing, order, current_stage, incoming_status, stored_items, incoming_items
             )
+        elif incoming_status not in _PRE_SHIPMENT_STATUSES and not shipment_stage(order.order_status):
+            status = FullOrderSyncStatus.CONFLICT
+            reasons = ("Unrecognized order status; shipment eligibility requires manual review.",)
+        elif existing is None:
+            status = FullOrderSyncStatus.NEW
         elif {item.item_index for item in stored_items} - {item.item_index for item in incoming_items}:
             # Preserve the existing PostgreSQL no-deletion boundary even before shipment.
             status = FullOrderSyncStatus.CONFLICT
             reasons = ("Incoming lines would remove an existing item identity; manual review is required.",)
         else:
-            # Preserve MY's established Listing-maintained mapping across reuploads,
-            # including the first shipment. SG continues to use validated incoming mappings.
+            # SG continues to use validated incoming mappings. MY may retain
+            # manual Listing mappings only for the same product identity.
             if order.market == MarketKey.SHOPEE_MY.value:
-                mappings = {item.item_index: item.resolve_sku for item in stored_items}
-                incoming_items = tuple(
-                    replace(item, resolve_sku=mappings.get(item.item_index, item.resolve_sku))
-                    for item in incoming_items
+                incoming_items, reasons = _my_pre_shipment_mappings(
+                    stored_items, batch_items[identity]
                 )
             status = (
+                FullOrderSyncStatus.CONFLICT if reasons else
                 FullOrderSyncStatus.UNCHANGED
                 if (existing.order_status, existing.order_created_date, stored_items)
                 == (order.order_status, order.order_created_date, incoming_items)

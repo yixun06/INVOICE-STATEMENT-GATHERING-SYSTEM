@@ -4320,8 +4320,8 @@ def _render_full_order_sync_conflicts(result: FullOrderSyncResult | None, *, com
     if result is None or not result.conflicts:
         return
     st.warning(
-        "Sync finished with orders needing review. Their locked shipment facts were retained."
-        if committed else "Review these orders. Full Order sync protects their locked shipment facts."
+        "Sync finished with orders needing review. Existing product facts were retained; new blocked orders were not imported."
+        if committed else "Review these orders. Unverified changes will not replace existing product facts."
     )
     st.dataframe(
         [
@@ -4333,7 +4333,7 @@ def _render_full_order_sync_conflicts(result: FullOrderSyncResult | None, *, com
                 "Outcome": (
                     ("Status updated only" if committed else "Status-only update")
                     if decision.status is FullOrderSyncStatus.STATUS_ONLY
-                    else "Retained for review"
+                    else "Retained for review" if decision.current_status else "Not imported; review required"
                 ),
                 "Reason": " ".join(decision.review_reasons),
             }
