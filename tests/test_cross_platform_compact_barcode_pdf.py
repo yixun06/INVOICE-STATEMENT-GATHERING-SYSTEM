@@ -1,6 +1,7 @@
 from datetime import date
 from decimal import Decimal
 from io import BytesIO
+import json
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,9 @@ from src.invoice_app.services.compact_barcode_pdf import (
 from src.invoice_app.services.cross_platform_compact_barcode_pdf import (
     build_cross_platform_compact_barcode_report,
     export_cross_platform_compact_barcode_pdf,
+)
+from src.invoice_app.services.cross_platform_compact_barcode_json import (
+    export_cross_platform_compact_barcode_json,
 )
 from src.invoice_app.services.cross_platform_product_summary import (
     CrossPlatformDateType,
@@ -447,7 +451,7 @@ def test_renderer_is_independent_of_streamlit_and_the_legacy_exporter_is_untouch
     assert "google_sheets" not in renderer
 
 
-def test_cross_platform_ui_keeps_both_exports_and_passes_the_same_summary(monkeypatch):
+def test_cross_platform_ui_exports_json_and_compact_pdf_from_same_summary(monkeypatch):
     from src.invoice_app.ui import cross_platform_product_summary as ui
 
     summary = _summary(_row(1))
@@ -462,13 +466,48 @@ def test_cross_platform_ui_keeps_both_exports_and_passes_the_same_summary(monkey
     monkeypatch.setattr(ui.st, "subheader", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(ui.st, "dataframe", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(ui.st, "download_button", lambda label, data, **kwargs: downloads.append((label, data, kwargs)))
-    monkeypatch.setattr(ui, "export_cross_platform_product_summary_barcode_table_pdf", lambda received: calls.append(("legacy", received)) or b"legacy")
+    monkeypatch.setattr(ui, "export_cross_platform_compact_barcode_json", lambda received: calls.append(("json", received)) or b"{}")
     monkeypatch.setattr(ui, "export_cross_platform_compact_barcode_pdf", lambda received: calls.append(("compact", received)) or b"compact")
 
     ui.render_cross_platform_product_summary(CrossPlatformReportingSnapshot(()))
 
-    assert calls == [("legacy", summary), ("compact", summary)]
+    assert calls == [("json", summary), ("compact", summary)]
     assert [label for label, _data, _kwargs in downloads] == [
-        "Consolidated Product Summary Barcode Table PDF",
+        "Export as JSON File",
         "Export Compact Barcode PDF",
     ]
+
+
+def test_json_uses_shared_compact_report_and_exact_pos_quantities_and_money():
+    summary = _summary(
+        _row(1, sku_code="0123456789012", nav="000123", product_name="有机产品", quantity=2),
+        _row(2, unit_price=Decimal("6.00"), quantity=2,
+             discount_amount=Decimal("3.00"), amount=Decimal("9.00"),
+             resolve_sku="9555208010555-2;9555208010678"),
+        _row(3, sku_code="NO-BARCODE", resolve_sku_warning="Review required"),
+    )
+    compact = build_cross_platform_compact_barcode_report(summary)
+    raw = export_cross_platform_compact_barcode_json(summary)
+    payload = json.loads(raw)
+    assert payload["schema_version"] == 1
+    assert payload["platform"] == compact.platform
+    assert payload["currency_code"] == compact.currency_code
+    assert payload["reporting_period"] == compact.reporting_period
+    assert payload["date_type"] == summary.date_type.value
+    assert payload["from_date"] == "2026-10-01"
+    assert payload["to_date"] == "2026-10-31"
+    assert payload["metrics"] == [{"label": m.label, "value": m.value} for m in compact.metrics]
+    assert len(payload["rows"]) == len(compact.rows) == 3
+    assert [r["seller_sku"] for r in payload["rows"]] == [r.seller_sku for r in compact.rows]
+    assert payload["rows"][0]["seller_sku"] == "0123456789012"
+    assert payload["rows"][0]["nav"] == "000123"
+    assert "有机产品" in raw.decode("utf-8")
+    assert payload["rows"][1]["report_quantity"] == 2
+    assert payload["rows"][1]["amount"] == "9.00"
+    assert [c["scan_quantity"] for c in payload["rows"][1]["pos_components"]] == [4, 2]
+    assert [a["pos_quantity"] for a in payload["rows"][1]["pos_component_allocations"]] == [4, 2]
+    assert sum(Decimal(a["amount"]) for a in payload["rows"][1]["pos_component_allocations"]) == Decimal("9.00")
+    assert payload["rows"][2]["barcode"] is None
+    assert payload["rows"][2]["barcode_status"] == "UNAVAILABLE"
+    assert payload["rows"][2]["pos_components"] == []
+    assert "source_items" not in payload

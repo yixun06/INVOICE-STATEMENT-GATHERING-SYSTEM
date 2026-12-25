@@ -19,8 +19,8 @@ from src.invoice_app.services.cross_platform_product_summary import (
     build_cross_platform_product_summary,
     cross_platform_backend_available,
 )
-from src.invoice_app.services.cross_platform_product_summary_barcode_table_export import (
-    export_cross_platform_product_summary_barcode_table_pdf,
+from src.invoice_app.services.cross_platform_compact_barcode_json import (
+    export_cross_platform_compact_barcode_json,
 )
 from src.invoice_app.services.cross_platform_compact_barcode_pdf import (
     export_cross_platform_compact_barcode_pdf,
@@ -93,7 +93,7 @@ def clear_cross_platform_reporting_snapshot_cache() -> None:
 def render_cross_platform_product_summary(
     snapshot: CrossPlatformReportingSnapshot | None = None,
 ) -> None:
-    """Render one source snapshot; its final rowset drives both table and PDF."""
+    """Render one source snapshot; its final rowset drives the table, JSON and Compact PDF."""
 
     st.title("Consolidated Product Summary")
     (
@@ -182,11 +182,11 @@ def render_cross_platform_product_summary(
         height=320,
     )
     st.download_button(
-        "Consolidated Product Summary Barcode Table PDF",
-        export_cross_platform_product_summary_barcode_table_pdf(summary),
-        file_name="consolidated-product-summary.pdf",
-        mime="application/pdf",
-        icon=":material/picture_as_pdf:",
+        "Export as JSON File",
+        export_cross_platform_compact_barcode_json(summary),
+        file_name="consolidated-product-summary-compact-barcode.json",
+        mime="application/json",
+        icon=":material/data_object:",
         type="primary",
     )
     st.download_button(

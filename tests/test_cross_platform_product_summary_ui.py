@@ -158,7 +158,7 @@ from src.invoice_app.services.cross_platform_product_summary import (
 )
 from src.invoice_app.ui import cross_platform_product_summary as cross_ui
 
-cross_ui.export_cross_platform_product_summary_barcode_table_pdf = lambda *args, **kwargs: b"%PDF-test"
+cross_ui.export_cross_platform_compact_barcode_json = lambda *args, **kwargs: b"{}"
 if "calendar_range_seeded" not in st.session_state:
     st.session_state["calendar_range_seeded"] = True
     st.session_state["cross_platform_reporting_date_scope"] = "Selected dates"
@@ -220,7 +220,7 @@ from src.invoice_app.services.cross_platform_product_summary import (
 )
 from src.invoice_app.ui import cross_platform_product_summary as cross_ui
 
-cross_ui.export_cross_platform_product_summary_barcode_table_pdf = lambda *args, **kwargs: b"%PDF-test"
+cross_ui.export_cross_platform_compact_barcode_json = lambda *args, **kwargs: b"{}"
 snapshot = CrossPlatformReportingSnapshot((
     CommittedReportingItem(
         platform="Shopee", currency="RM", order_id="SHP-1", item_index=0,
@@ -269,7 +269,7 @@ from src.invoice_app.services.cross_platform_product_summary import (
 )
 from src.invoice_app.ui import cross_platform_product_summary as cross_ui
 
-cross_ui.export_cross_platform_product_summary_barcode_table_pdf = lambda *args, **kwargs: b"%PDF-test"
+cross_ui.export_cross_platform_compact_barcode_json = lambda *args, **kwargs: b"{}"
 snapshot = CrossPlatformReportingSnapshot((
     CommittedReportingItem(
         platform="Shopee", currency="RM", order_id="SHP-PENDING", item_index=0,
@@ -330,7 +330,7 @@ from src.invoice_app.services.cross_platform_product_summary import (
 )
 from src.invoice_app.ui import cross_platform_product_summary as cross_ui
 
-cross_ui.export_cross_platform_product_summary_barcode_table_pdf = lambda *args, **kwargs: b"%PDF-test"
+cross_ui.export_cross_platform_compact_barcode_json = lambda *args, **kwargs: b"{}"
 st.session_state["cross_platform_reporting_from_date_calendar"] = {
     "value": "2026-08-10"
 }
@@ -379,13 +379,18 @@ from src.invoice_app.services.cross_platform_product_summary import (
 )
 from src.invoice_app.ui import cross_platform_product_summary as cross_ui
 
+from src.invoice_app.services.cross_platform_compact_barcode_json import export_cross_platform_compact_barcode_json
+import json
+
 def capture_export(summary):
     st.session_state["exported_payout_dates"] = [
         item.payout_completed_date.isoformat() for item in summary.source_items
     ]
-    return b"%PDF-test"
+    exported = export_cross_platform_compact_barcode_json(summary)
+    st.session_state["exported_json"] = json.loads(exported)
+    return exported
 
-cross_ui.export_cross_platform_product_summary_barcode_table_pdf = capture_export
+cross_ui.export_cross_platform_compact_barcode_json = capture_export
 st.session_state["cross_platform_reporting_date_scope"] = "Selected dates"
 st.session_state["cross_platform_reporting_from_date_calendar"] = {
     "value": "2026-08-03"
@@ -427,8 +432,12 @@ cross_ui.render_cross_platform_product_summary(snapshot)
     assert calendars[1]["allowed_dates"] == ["2026-08-05"]
     assert app.dataframe[0].value["SKU Code"].tolist() == ["SKU-2", "SKU-3"]
     assert app.session_state["exported_payout_dates"] == ["2026-08-03", "2026-08-05"]
+    exported = app.session_state["exported_json"]
+    assert [row["seller_sku"] for row in exported["rows"]] == ["SKU-2", "SKU-3"]
+    assert exported["from_date"] == "2026-08-03"
+    assert exported["to_date"] == "2026-08-05"
     assert [element.label for element in app.get("download_button")] == [
-        "Consolidated Product Summary Barcode Table PDF",
+        "Export as JSON File",
         "Export Compact Barcode PDF",
     ]
 
@@ -487,7 +496,7 @@ def test_cross_platform_calendar_explains_when_the_order_created_date_domain_is_
 from src.invoice_app.services.cross_platform_product_summary import CrossPlatformReportingSnapshot
 from src.invoice_app.ui import cross_platform_product_summary as cross_ui
 
-cross_ui.export_cross_platform_product_summary_barcode_table_pdf = lambda *args, **kwargs: b"%PDF-test"
+cross_ui.export_cross_platform_compact_barcode_json = lambda *args, **kwargs: b"{}"
 cross_ui.render_cross_platform_product_summary(CrossPlatformReportingSnapshot(()))
 '''
     )
