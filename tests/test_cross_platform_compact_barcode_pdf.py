@@ -381,6 +381,17 @@ def test_full_order_current_resolve_sku_overrides_same_ean_numeric_seller_sku_su
     assert compact_row.seller_sku == "9555208010555-4"
     assert compact_row.resolve_sku == "9555208010555"
     assert [component.scan_quantity(compact_row.report_quantity) for component in compact_row.pos_components] == [1]
+    assert compact_row.price_status is PriceStatus.BUNDLE_PRICE_REVIEW_REQUIRED
+    exported = json.loads(export_cross_platform_compact_barcode_json(summary))["rows"][0]
+    assert exported["effective_scan_quantity"] == exported["pos_components"][0]["scan_quantity"] == 1
+    assert exported["bundle_status"] == "NORMAL"
+    assert exported["bundle_multiplier"] is None
+    assert exported["price_status"] == "BUNDLE_PRICE_REVIEW_REQUIRED"
+    pdf = export_cross_platform_compact_barcode_pdf(summary)
+    text = "\n".join(page.extract_text() for page in PdfReader(BytesIO(pdf)).pages)
+    assert "POS SCAN QTY: 1" in text
+    assert "BUNDLE PRICE REVIEW REQUIRED" in text
+    assert "SCAN QTY: 4" not in text
 
 
 def test_compact_adapter_never_selects_one_conflicting_resolve_sku_for_a_summary_group():
@@ -451,40 +462,15 @@ def test_renderer_is_independent_of_streamlit_and_the_legacy_exporter_is_untouch
     assert "google_sheets" not in renderer
 
 
-def test_cross_platform_ui_exports_json_and_compact_pdf_from_same_summary(monkeypatch):
-    from src.invoice_app.ui import cross_platform_product_summary as ui
-
-    summary = _summary(_row(1))
-    calls = []
-    downloads = []
-    monkeypatch.setattr(ui, "_render_platform_filter", lambda: (CrossPlatformDateType.ORDER_CREATED, "Shopee MY", False, object(), object()))
-    monkeypatch.setattr(ui, "_render_date_filters", lambda *_args, **_kwargs: (date(2026, 10, 1), date(2026, 10, 31)))
-    monkeypatch.setattr(ui, "cross_platform_backend_available", lambda _platform: True)
-    monkeypatch.setattr(ui, "build_cross_platform_product_summary", lambda *_args, **_kwargs: summary)
-    monkeypatch.setattr(ui, "_render_summary_dashboard", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(ui.st, "title", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(ui.st, "subheader", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(ui.st, "dataframe", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(ui.st, "download_button", lambda label, data, **kwargs: downloads.append((label, data, kwargs)))
-    monkeypatch.setattr(ui, "export_cross_platform_compact_barcode_json", lambda received: calls.append(("json", received)) or b"{}")
-    monkeypatch.setattr(ui, "export_cross_platform_compact_barcode_pdf", lambda received: calls.append(("compact", received)) or b"compact")
-
-    ui.render_cross_platform_product_summary(CrossPlatformReportingSnapshot(()))
-
-    assert calls == [("json", summary), ("compact", summary)]
-    assert [label for label, _data, _kwargs in downloads] == [
-        "Export as JSON File",
-        "Export Compact Barcode PDF",
-    ]
-
-
 def test_json_uses_shared_compact_report_and_exact_pos_quantities_and_money():
     summary = _summary(
-        _row(1, sku_code="0123456789012", nav="000123", product_name="有机产品", quantity=2),
+        _row(1, sku_code="0123456789012", nav="000123", product_name="有机产品", quantity=2,
+             unit_price=Decimal("20.900000000000000001")),
         _row(2, unit_price=Decimal("6.00"), quantity=2,
              discount_amount=Decimal("3.00"), amount=Decimal("9.00"),
              resolve_sku="9555208010555-2;9555208010678"),
         _row(3, sku_code="NO-BARCODE", resolve_sku_warning="Review required"),
+        _row(4, sku_code="SYNTH-MANUAL", resolve_sku="NAV:000123;0123456789012-0"),
     )
     compact = build_cross_platform_compact_barcode_report(summary)
     raw = export_cross_platform_compact_barcode_json(summary)
@@ -497,10 +483,14 @@ def test_json_uses_shared_compact_report_and_exact_pos_quantities_and_money():
     assert payload["from_date"] == "2026-10-01"
     assert payload["to_date"] == "2026-10-31"
     assert payload["metrics"] == [{"label": m.label, "value": m.value} for m in compact.metrics]
-    assert len(payload["rows"]) == len(compact.rows) == 3
+    assert len(payload["rows"]) == len(compact.rows) == 4
     assert [r["seller_sku"] for r in payload["rows"]] == [r.seller_sku for r in compact.rows]
     assert payload["rows"][0]["seller_sku"] == "0123456789012"
     assert payload["rows"][0]["nav"] == "000123"
+    assert payload["rows"][0]["barcode"] == "0123456789012"
+    assert payload["rows"][0]["pos_components"][0]["identifier"] == "0123456789012"
+    assert payload["rows"][0]["unit_price"] == "20.900000000000000001"
+    assert payload["rows"][0]["pos_override_unit_price"] is None
     assert "有机产品" in raw.decode("utf-8")
     assert payload["rows"][1]["report_quantity"] == 2
     assert payload["rows"][1]["amount"] == "9.00"
@@ -510,4 +500,7 @@ def test_json_uses_shared_compact_report_and_exact_pos_quantities_and_money():
     assert payload["rows"][2]["barcode"] is None
     assert payload["rows"][2]["barcode_status"] == "UNAVAILABLE"
     assert payload["rows"][2]["pos_components"] == []
+    manual, review = payload["rows"][3]["pos_components"]
+    assert (manual["identifier"], manual["barcode"], manual["scan_quantity"]) == ("000123", None, 1)
+    assert (review["barcode"], review["units_per_listing_item"], review["scan_quantity"]) == (None, None, None)
     assert "source_items" not in payload

@@ -1,9 +1,11 @@
+from contextlib import nullcontext
 from datetime import date
 from decimal import Decimal
 import json
-from pathlib import Path
+from io import BytesIO
 
 import pytest
+from pypdf import PdfReader
 from streamlit.testing.v1 import AppTest
 
 
@@ -43,7 +45,7 @@ def test_cross_platform_renderer_receives_the_canonical_column_order(monkeypatch
     monkeypatch.setattr(
         cross_ui,
         "_render_platform_filter",
-        lambda: (CrossPlatformDateType.PAYOUT, "Shopee MY", True, None, None),
+        lambda: (CrossPlatformDateType.PAYOUT, "Shopee MY", True, nullcontext()),
     )
     monkeypatch.setattr(
         cross_ui,
@@ -109,7 +111,7 @@ def test_cross_platform_dashboard_uses_the_final_table_rowset_for_all_metrics(mo
     monkeypatch.setattr(
         cross_ui,
         "_render_platform_filter",
-        lambda: (CrossPlatformDateType.PAYOUT, "Shopee MY", True, None, None),
+        lambda: (CrossPlatformDateType.PAYOUT, "Shopee MY", True, nullcontext()),
     )
     monkeypatch.setattr(
         cross_ui,
@@ -144,394 +146,261 @@ def test_cross_platform_dashboard_uses_the_final_table_rowset_for_all_metrics(mo
     ]
 
 
-def test_cross_platform_dashboard_uses_the_calendar_range_to_filter_results():
-    app = AppTest.from_string(
-        '''
-from datetime import date
-from decimal import Decimal
+def _render_synthetic_summary():
+    from datetime import date
+    from decimal import Decimal
 
-import streamlit as st
+    import streamlit as st
 
-from src.invoice_app.services.cross_platform_product_summary import (
-    CommittedReportingItem,
-    CrossPlatformReportingSnapshot,
-)
-from src.invoice_app.ui import cross_platform_product_summary as cross_ui
-
-cross_ui.export_cross_platform_compact_barcode_json = lambda *args, **kwargs: b"{}"
-if "calendar_range_seeded" not in st.session_state:
-    st.session_state["calendar_range_seeded"] = True
-    st.session_state["cross_platform_reporting_date_scope"] = "Selected dates"
-    st.session_state["cross_platform_reporting_from_date_calendar"] = {
-        "value": "2026-08-08"
-    }
-    st.session_state["cross_platform_reporting_to_date_calendar"] = {
-        "value": "2026-08-09"
-    }
-snapshot = CrossPlatformReportingSnapshot((
-    CommittedReportingItem(
-        platform="Shopee", currency="RM", order_id="SHP-1", item_index=0,
-        payout_completed_date=date(2026, 8, 8), order_created_date=date(2026, 8, 8), seller_sku="SKU-1", nav="300001",
-        description="Persisted Tea", variation="", quantity=1,
-        unit_price=Decimal("10.00"), line_subtotal=Decimal("10.00"),
-        promotion_group_id=None, promotion_label=None, source_group_total=None,
-    ),
-    CommittedReportingItem(
-        platform="Shopee", currency="RM", order_id="SHP-2", item_index=0,
-        payout_completed_date=date(2026, 8, 9), order_created_date=date(2026, 8, 9), seller_sku="SKU-2", nav="300002",
-        description="Persisted Coffee", variation="", quantity=2,
-        unit_price=Decimal("10.00"), line_subtotal=Decimal("20.00"),
-        promotion_group_id=None, promotion_label=None, source_group_total=None,
-    ),
-))
-cross_ui.render_cross_platform_product_summary(snapshot)
-'''
+    from src.invoice_app.services.cross_platform_product_summary import (
+        CommittedReportingItem,
+        CrossPlatformReportingSnapshot,
     )
-    app.run(timeout=20)
+    from src.invoice_app.ui import cross_platform_product_summary as ui
 
-    assert [(element.label, element.value) for element in app.metric] == [
-        ("Total Product", "2"),
-        ("Total Quantity", "3"),
-        ("Total Original Sales", "RM 30.00"),
-        ("Total Discount Given", "RM 0.00"),
-        ("Total Amount", "RM 30.00"),
-    ]
-
-    app.selectbox[1].set_value("Shopee SG").run(timeout=20)
-
-    assert app.metric == []
-    assert [message.value for message in app.info] == [
-        "No order created dates are available for the selected platform."
-    ]
-    assert app.dataframe == []
-    assert app.session_state["cross_platform_reporting_from_date_calendar"] == {}
-    assert app.session_state["cross_platform_reporting_to_date_calendar"] == {}
-
-
-def test_cross_platform_page_renders_only_the_committed_product_summary_table():
-    app = AppTest.from_string(
-        '''
-from datetime import date
-from decimal import Decimal
-
-from src.invoice_app.services.cross_platform_product_summary import (
-    CommittedReportingItem,
-    CrossPlatformReportingSnapshot,
-)
-from src.invoice_app.ui import cross_platform_product_summary as cross_ui
-
-cross_ui.export_cross_platform_compact_barcode_json = lambda *args, **kwargs: b"{}"
-snapshot = CrossPlatformReportingSnapshot((
-    CommittedReportingItem(
-        platform="Shopee", currency="RM", order_id="SHP-1", item_index=0,
-        payout_completed_date=date(2026, 8, 8), order_created_date=date(2026, 8, 1), seller_sku="9555208107347",
-        nav="300001", description="Persisted Tea", variation="500ml", quantity=2,
-        unit_price=Decimal("10.00"), line_subtotal=Decimal("18.00"),
-        promotion_group_id=None, promotion_label=None, source_group_total=None,
-    ),
-))
-cross_ui.render_cross_platform_product_summary(snapshot)
-'''
+    facts = (
+        ("Shopee", "RM", "SYNTH-EARLY", date(2026, 12, 20), None),
+        ("Shopee", "RM", "SYNTH-START", date(2026, 12, 31), date(2026, 12, 31)),
+        ("Shopee", "RM", "SYNTH-END", date(2027, 1, 2), date(2027, 1, 2)),
+        ("Shopee", "RM", "SYNTH-LATE", date(2027, 1, 3), date(2027, 1, 4)),
+        ("Shopee SG", "S$", "SYNTH-SG", date(2026, 12, 31), None),
     )
-    app.run(timeout=20)
+    items = tuple(
+        CommittedReportingItem(
+            platform=platform, currency=currency, order_id=f"PRIVATE-ORDER-{sku}", item_index=0,
+            payout_completed_date=payout, order_created_date=created, seller_sku=sku,
+            nav="000123", description=sku, variation="", quantity=2,
+            unit_price=Decimal("5.00"), line_subtotal=Decimal("9.00"),
+            promotion_group_id=None, promotion_label=None, source_group_total=None,
+        )
+        for platform, currency, sku, created, payout in facts
+        if sku not in st.session_state.get("removed_skus", ())
+    )
+    ui.render_cross_platform_product_summary(CrossPlatformReportingSnapshot(items))
 
+
+@pytest.fixture
+def summary_app():
+    return AppTest.from_function(_render_synthetic_summary, default_timeout=20).run()
+
+
+def _assert_no_report(app):
     assert app.exception == []
+    assert app.metric == []
+    assert app.dataframe == []
+    assert app.get("download_button") == []
+
+
+def test_cross_platform_page_defaults_to_one_empty_native_range(summary_app):
+    app = summary_app
+
     assert [element.value for element in app.title] == ["Consolidated Product Summary"]
     assert [element.label for element in app.selectbox] == [
-        "Date Type", "Platform", "Date range"
+        "Date Type", "Platform", "Date range",
     ]
     assert app.selectbox[0].value.value == "Order Created Date"
     assert app.selectbox[1].options == ["Shopee MY", "Shopee SG"]
-    assert "Shopee SG" in app.selectbox[1].options
-    assert "All" not in app.selectbox[1].options
-    assert "Shopee" not in app.selectbox[1].options
-    assert "ZENXIN" not in app.selectbox[1].options
-    assert [element.value for element in app.caption] == [
-        "Current view: Order Created Date",
-        "Select a valid From and To order created date.",
-    ]
-    assert app.date_input == []
     assert app.selectbox[2].value == "Selected dates"
-    assert app.toggle == []
-    assert app.dataframe == []
-    assert app.get("download_button") == []
+    assert len(app.date_input) == 1
+    picker = app.date_input[0]
+    assert picker.label == "From Date / To Date"
+    assert picker.proto.is_range
+    assert not picker.proto.disabled
+    assert picker.value == ()
+    assert (picker.min, picker.max) == (date(2026, 12, 20), date(2027, 1, 3))
+    assert app.get("bidi_component") == []
+    _assert_no_report(app)
 
 
-def test_cross_platform_date_type_switches_the_current_view_and_payout_eligibility():
-    app = AppTest.from_string(
-        '''
-from datetime import date
-from decimal import Decimal
+@pytest.mark.parametrize("selected", [(date(2026, 12, 31),), ()])
+def test_cross_platform_partial_or_cleared_range_does_not_apply(summary_app, selected):
+    app = summary_app
+    day = date(2026, 12, 31)
+    app.date_input[0].set_value((day, day)).run()
+    assert len(app.dataframe) == 1
 
-from src.invoice_app.services.cross_platform_product_summary import (
-    CommittedReportingItem,
-    CrossPlatformReportingSnapshot,
-)
-from src.invoice_app.ui import cross_platform_product_summary as cross_ui
+    app.date_input[0].set_value(selected).run()
 
-cross_ui.export_cross_platform_compact_barcode_json = lambda *args, **kwargs: b"{}"
-snapshot = CrossPlatformReportingSnapshot((
-    CommittedReportingItem(
-        platform="Shopee", currency="RM", order_id="SHP-PENDING", item_index=0,
-        payout_completed_date=None, order_created_date=date(2026, 8, 1),
-        seller_sku="SKU-PENDING", nav="300001", description="Pending Tea", variation="",
-        quantity=1, unit_price=Decimal("10.00"), line_subtotal=Decimal("10.00"),
-        promotion_group_id=None, promotion_label=None, source_group_total=None,
-    ),
-    CommittedReportingItem(
-        platform="Shopee", currency="RM", order_id="SHP-RELEASED", item_index=0,
-        payout_completed_date=date(2026, 8, 8), order_created_date=date(2026, 8, 2),
-        seller_sku="SKU-RELEASED", nav="300002", description="Released Coffee", variation="",
-        quantity=1, unit_price=Decimal("10.00"), line_subtotal=Decimal("10.00"),
-        promotion_group_id=None, promotion_label=None, source_group_total=None,
-    ),
-))
-cross_ui.render_cross_platform_product_summary(snapshot)
-'''
+    assert app.date_input[0].value == selected
+    assert "Select a start and end date." in app.caption[-1].value
+    _assert_no_report(app)
+
+
+def test_cross_platform_inclusive_cross_year_range_filters_both_downloads(summary_app, monkeypatch):
+    from src.invoice_app.ui import cross_platform_product_summary as ui
+
+    calls = {}
+
+    def capture(name, exporter):
+        def export(summary):
+            data = exporter(summary)
+            calls[name] = summary, data
+            return data
+
+        return export
+
+    monkeypatch.setattr(
+        ui, "export_cross_platform_compact_barcode_json",
+        capture("json", ui.export_cross_platform_compact_barcode_json),
     )
-    app.run(timeout=20)
-
-    assert [element.value for element in app.caption] == [
-        "Current view: Order Created Date",
-        "Select a valid From and To order created date.",
-    ]
-
-    app.selectbox[2].set_value("All dates").run(timeout=20)
-
-    calendars = [json.loads(calendar.proto.json) for calendar in app.get("bidi_component")]
-    assert [(calendar["value"], calendar["disabled"]) for calendar in calendars] == [
-        ("2026-08-01", True),
-        ("2026-08-02", True),
-    ]
-    assert app.dataframe[0].value["SKU Code"].tolist() == [
-        "SKU-PENDING",
-        "SKU-RELEASED",
-    ]
-
-    app.selectbox[0].set_value("Payout Date").run(timeout=20)
-
-    assert [element.value for element in app.caption] == [
-        "Current view: Payout Date"
-    ]
-    assert app.dataframe[0].value["SKU Code"].tolist() == ["SKU-RELEASED"]
-
-
-def test_cross_platform_page_rejects_an_invalid_selected_payout_range_without_table_or_pdf():
-    app = AppTest.from_string(
-        '''
-from datetime import date
-from decimal import Decimal
-
-import streamlit as st
-
-from src.invoice_app.services.cross_platform_product_summary import (
-    CommittedReportingItem,
-    CrossPlatformReportingSnapshot,
-)
-from src.invoice_app.ui import cross_platform_product_summary as cross_ui
-
-cross_ui.export_cross_platform_compact_barcode_json = lambda *args, **kwargs: b"{}"
-st.session_state["cross_platform_reporting_from_date_calendar"] = {
-    "value": "2026-08-10"
-}
-st.session_state["cross_platform_reporting_to_date_calendar"] = {
-    "value": "2026-08-08"
-}
-st.session_state["cross_platform_reporting_date_scope"] = "Selected dates"
-snapshot = CrossPlatformReportingSnapshot((
-    CommittedReportingItem(
-        platform="Shopee", currency="RM", order_id="SHP-1", item_index=0,
-        payout_completed_date=date(2026, 8, 8), order_created_date=date(2026, 8, 8), seller_sku="SKU-1", nav="300001",
-        description="Persisted Tea", variation="", quantity=1,
-        unit_price=Decimal("10.00"), line_subtotal=Decimal("10.00"),
-        promotion_group_id=None, promotion_label=None, source_group_total=None,
-    ),
-    CommittedReportingItem(
-        platform="Shopee", currency="RM", order_id="SHP-2", item_index=0,
-        payout_completed_date=date(2026, 8, 10), order_created_date=date(2026, 8, 10), seller_sku="SKU-2", nav="300002",
-        description="Persisted Coffee", variation="", quantity=1,
-        unit_price=Decimal("10.00"), line_subtotal=Decimal("10.00"),
-        promotion_group_id=None, promotion_label=None, source_group_total=None,
-    ),
-))
-cross_ui.render_cross_platform_product_summary(snapshot)
-'''
+    monkeypatch.setattr(
+        ui, "export_cross_platform_compact_barcode_pdf",
+        capture("pdf", ui.export_cross_platform_compact_barcode_pdf),
     )
-    app.run(timeout=20)
-
-    assert app.error == []
-    assert app.dataframe == []
-    assert app.get("download_button") == []
-    assert app.metric == []
-
-
-def test_cross_platform_calendar_accepts_an_ordinary_inclusive_date_range():
-    app = AppTest.from_string(
-        '''
-from datetime import date
-from decimal import Decimal
-
-import streamlit as st
-
-from src.invoice_app.services.cross_platform_product_summary import (
-    CommittedReportingItem,
-    CrossPlatformReportingSnapshot,
-)
-from src.invoice_app.ui import cross_platform_product_summary as cross_ui
-
-from src.invoice_app.services.cross_platform_compact_barcode_json import export_cross_platform_compact_barcode_json
-import json
-
-def capture_export(summary):
-    st.session_state["exported_payout_dates"] = [
-        item.payout_completed_date.isoformat() for item in summary.source_items
-    ]
-    exported = export_cross_platform_compact_barcode_json(summary)
-    st.session_state["exported_json"] = json.loads(exported)
-    return exported
-
-cross_ui.export_cross_platform_compact_barcode_json = capture_export
-st.session_state["cross_platform_reporting_date_scope"] = "Selected dates"
-st.session_state["cross_platform_reporting_from_date_calendar"] = {
-    "value": "2026-08-03"
-}
-st.session_state["cross_platform_reporting_to_date_calendar"] = {
-    "value": "2026-08-05"
-}
-snapshot = CrossPlatformReportingSnapshot((
-    CommittedReportingItem(
-        platform="Shopee", currency="RM", order_id="SHP-1", item_index=0,
-        payout_completed_date=date(2026, 8, 1), order_created_date=date(2026, 8, 1), seller_sku="SKU-1", nav="300001",
-        description="Persisted Tea", variation="", quantity=1,
-        unit_price=Decimal("10.00"), line_subtotal=Decimal("10.00"),
-        promotion_group_id=None, promotion_label=None, source_group_total=None,
-    ),
-    CommittedReportingItem(
-        platform="Shopee", currency="RM", order_id="SHP-2", item_index=0,
-        payout_completed_date=date(2026, 8, 3), order_created_date=date(2026, 8, 3), seller_sku="SKU-2", nav="300002",
-        description="Persisted Coffee", variation="", quantity=1,
-        unit_price=Decimal("10.00"), line_subtotal=Decimal("10.00"),
-        promotion_group_id=None, promotion_label=None, source_group_total=None,
-    ),
-    CommittedReportingItem(
-        platform="Shopee", currency="RM", order_id="SHP-3", item_index=0,
-        payout_completed_date=date(2026, 8, 5), order_created_date=date(2026, 8, 5), seller_sku="SKU-3", nav="300003",
-        description="Persisted Cocoa", variation="", quantity=1,
-        unit_price=Decimal("10.00"), line_subtotal=Decimal("10.00"),
-        promotion_group_id=None, promotion_label=None, source_group_total=None,
-    ),
-))
-cross_ui.render_cross_platform_product_summary(snapshot)
-'''
-    )
-    app.run(timeout=20)
+    app = summary_app
+    selected = (date(2026, 12, 31), date(2027, 1, 2))
+    app.date_input[0].set_value(selected).run()
 
     assert app.exception == []
-    assert app.error == []
-    calendars = [json.loads(calendar.proto.json) for calendar in app.get("bidi_component")]
-    assert calendars[1]["allowed_dates"] == ["2026-08-05"]
-    assert app.dataframe[0].value["SKU Code"].tolist() == ["SKU-2", "SKU-3"]
-    assert app.session_state["exported_payout_dates"] == ["2026-08-03", "2026-08-05"]
-    exported = app.session_state["exported_json"]
-    assert [row["seller_sku"] for row in exported["rows"]] == ["SKU-2", "SKU-3"]
-    assert exported["from_date"] == "2026-08-03"
-    assert exported["to_date"] == "2026-08-05"
-    assert [element.label for element in app.get("download_button")] == [
+    assert app.date_input[0].value == selected
+    skus = ["SYNTH-END", "SYNTH-START"]
+    assert app.dataframe[0].value["SKU Code"].tolist() == skus
+    assert [(element.label, element.value) for element in app.metric] == [
+        ("Total Product", "2"),
+        ("Total Quantity", "4"),
+        ("Total Original Sales", "RM 20.00"),
+        ("Total Discount Given", "RM 2.00"),
+        ("Total Amount", "RM 18.00"),
+    ]
+    json_summary, json_bytes = calls["json"]
+    pdf_summary, pdf_bytes = calls["pdf"]
+    assert json_summary is pdf_summary
+    assert {item.seller_sku for item in json_summary.source_items} == set(skus)
+    exported = json.loads(json_bytes)
+    assert [row["seller_sku"] for row in exported["rows"]] == skus
+    assert (exported["from_date"], exported["to_date"]) == ("2026-12-31", "2027-01-02")
+    assert exported["date_type"] == "Order Created Date"
+    pdf_text = "\n".join(page.extract_text() for page in PdfReader(BytesIO(pdf_bytes)).pages)
+    assert pdf_text.index(skus[0]) < pdf_text.index(skus[1])
+    for excluded in ("PRIVATE-ORDER", "SYNTH-EARLY", "SYNTH-LATE", "SYNTH-SG"):
+        assert excluded not in json_bytes.decode("utf-8")
+        assert excluded not in pdf_text
+    assert [element.proto.label for element in app.get("download_button")] == [
         "Export as JSON File",
         "Export Compact Barcode PDF",
     ]
 
 
-def test_cross_platform_calendar_resets_a_stale_date_that_is_not_allowed():
-    app = AppTest.from_string(
-        '''
-from datetime import date
-from decimal import Decimal
-
-import streamlit as st
-
-from src.invoice_app.services.cross_platform_product_summary import (
-    CommittedReportingItem,
-    CrossPlatformReportingSnapshot,
+@pytest.mark.parametrize(
+    "selected",
+    [
+        (date(2027, 1, 1),),
+        (date(2026, 12, 31), date(2027, 1, 1)),
+        (date(2027, 1, 1), date(2027, 1, 1)),
+    ],
 )
-from src.invoice_app.ui import cross_platform_product_summary as cross_ui
+def test_cross_platform_rejects_non_committed_endpoints(summary_app, selected):
+    app = summary_app
+    app.date_input[0].set_value(selected).run()
 
-st.session_state["cross_platform_reporting_date_scope"] = "All dates"
-st.session_state["cross_platform_reporting_from_date_calendar"] = {
-    "value": "2026-08-02"
-}
-st.session_state["cross_platform_reporting_to_date_calendar"] = {
-    "value": "2026-08-02"
-}
-snapshot = CrossPlatformReportingSnapshot((
-    CommittedReportingItem(
-        platform="Shopee", currency="RM", order_id="SHP-1", item_index=0,
-        payout_completed_date=date(2026, 8, 1), order_created_date=date(2026, 8, 1), seller_sku="SKU-1", nav="300001",
-        description="Persisted Tea", variation="", quantity=1,
-        unit_price=Decimal("10.00"), line_subtotal=Decimal("10.00"),
-        promotion_group_id=None, promotion_label=None, source_group_total=None,
-    ),
-    CommittedReportingItem(
-        platform="Shopee", currency="RM", order_id="SHP-2", item_index=0,
-        payout_completed_date=date(2026, 8, 3), order_created_date=date(2026, 8, 3), seller_sku="SKU-2", nav="300002",
-        description="Persisted Coffee", variation="", quantity=1,
-        unit_price=Decimal("10.00"), line_subtotal=Decimal("10.00"),
-        promotion_group_id=None, promotion_label=None, source_group_total=None,
-    ),
-))
-cross_ui.render_cross_platform_product_summary(snapshot)
-'''
-    )
-    app.run(timeout=20)
-
-    assert app.exception == []
-    assert app.error == []
-    assert app.dataframe[0].value["SKU Code"].tolist() == ["SKU-1", "SKU-2"]
-    assert app.get("download_button")
+    assert app.date_input[0].value == selected
+    warning = app.warning[0].value
+    assert "No committed order created date for 2027-01-01" in warning
+    assert "nearest committed date: 2026-12-31" in warning
+    _assert_no_report(app)
 
 
-def test_cross_platform_calendar_explains_when_the_order_created_date_domain_is_empty():
-    app = AppTest.from_string(
-        '''
-from src.invoice_app.services.cross_platform_product_summary import CrossPlatformReportingSnapshot
-from src.invoice_app.ui import cross_platform_product_summary as cross_ui
+def test_cross_platform_rejects_a_reversed_range(summary_app):
+    app = summary_app
+    app.date_input[0].set_value((date(2027, 1, 2), date(2026, 12, 31))).run()
 
-cross_ui.export_cross_platform_compact_barcode_json = lambda *args, **kwargs: b"{}"
-cross_ui.render_cross_platform_product_summary(CrossPlatformReportingSnapshot(()))
-'''
-    )
-    app.run(timeout=20)
+    assert [error.value for error in app.error] == ["From Date must be on or before To Date."]
+    _assert_no_report(app)
 
-    assert app.exception == []
-    assert "No order created dates are available for the selected platform." in [
-        message.value for message in app.info
+
+def test_cross_platform_platform_and_basis_switches_clear_selected_ranges(summary_app):
+    app = summary_app
+    day = date(2026, 12, 31)
+    app.date_input[0].set_value((day, day)).run()
+    assert app.dataframe[0].value["SKU Code"].tolist() == ["SYNTH-START"]
+
+    # This day is valid under both bases and in both markets.
+    app.selectbox[0].set_value("Payout Date").run()
+    assert app.date_input[0].value == ()
+    assert app.date_input[0].max == date(2027, 1, 4)
+    _assert_no_report(app)
+    app.date_input[0].set_value((day, day)).run()
+    assert app.dataframe[0].value["SKU Code"].tolist() == ["SYNTH-START"]
+
+    app.selectbox[0].set_value("Order Created Date").run()
+    assert app.date_input[0].value == ()
+    app.date_input[0].set_value((day, day)).run()
+    app.selectbox[1].set_value("Shopee SG").run()
+    assert app.date_input[0].value == ()
+    assert (app.date_input[0].min, app.date_input[0].max) == (day, day)
+    _assert_no_report(app)
+
+    app.date_input[0].set_value((day, day)).run()
+    assert app.dataframe[0].value["SKU Code"].tolist() == ["SYNTH-SG"]
+    app.selectbox[1].set_value("Shopee MY").run()
+    assert app.date_input[0].value == ()
+    _assert_no_report(app)
+
+
+def test_cross_platform_all_dates_shows_current_bounds_and_respects_basis(summary_app):
+    app = summary_app
+    day = date(2026, 12, 31)
+    app.date_input[0].set_value((day, day)).run()
+    app.selectbox[2].set_value("All dates").run()
+
+    assert app.date_input[0].proto.disabled
+    assert app.date_input[0].value == (date(2026, 12, 20), date(2027, 1, 3))
+    assert set(app.dataframe[0].value["SKU Code"]) == {
+        "SYNTH-EARLY", "SYNTH-START", "SYNTH-END", "SYNTH-LATE",
+    }
+
+    app.selectbox[0].set_value("Payout Date").run()
+
+    assert app.selectbox[2].value == "All dates"
+    assert app.date_input[0].proto.disabled
+    assert app.date_input[0].value == (day, date(2027, 1, 4))
+    assert set(app.dataframe[0].value["SKU Code"]) == {"SYNTH-START", "SYNTH-END", "SYNTH-LATE"}
+
+    app.session_state["removed_skus"] = ("SYNTH-LATE",)
+    app.run()
+    assert app.date_input[0].value == (day, date(2027, 1, 2))
+
+    app.selectbox[1].set_value("Shopee SG").run()
+
+    assert len(app.date_input) == 1
+    assert app.date_input[0].proto.disabled
+    assert app.date_input[0].value == ()
+    assert [message.value for message in app.info] == [
+        "No payout dates are available for the selected platform."
     ]
-    calendars = app.get("bidi_component")
-    assert len(calendars) == 2
-    assert [json.loads(calendar.proto.json) for calendar in calendars] == [
-        {
-            "label": "From Date",
-            "allowed_dates": [],
-            "min_date": None,
-            "max_date": None,
-            "value": None,
-            "disabled": True,
-            "scope_id": "Shopee MY:ORDER_CREATED",
-            "align_end": False,
-        },
-        {
-            "label": "To Date",
-            "allowed_dates": [],
-            "min_date": None,
-            "max_date": None,
-            "value": None,
-            "disabled": True,
-            "scope_id": "Shopee MY:ORDER_CREATED",
-            "align_end": True,
-        },
-    ]
-    assert app.session_state["cross_platform_reporting_from_date_calendar"] == {}
-    assert app.session_state["cross_platform_reporting_to_date_calendar"] == {}
+    _assert_no_report(app)
+
+    app.selectbox[0].set_value("Order Created Date").run()
+    assert app.date_input[0].value == (day, day)
+    assert app.dataframe[0].value["SKU Code"].tolist() == ["SYNTH-SG"]
+
+    app.selectbox[2].set_value("Selected dates").run()
+    assert not app.date_input[0].proto.disabled
+    assert app.date_input[0].value == ()
+    _assert_no_report(app)
+
+
+@pytest.mark.parametrize(
+    ("start", "removed", "warning"),
+    [
+        (date(2026, 12, 20), "SYNTH-EARLY", "The previous range is outside the available dates."),
+        (date(2026, 12, 31), "SYNTH-START", "No committed order created date for 2026-12-31"),
+    ],
+)
+def test_cross_platform_rechecks_selected_endpoints_on_snapshot_refresh(summary_app, start, removed, warning):
+    app = summary_app
+    end = date(2027, 1, 2)
+    app.date_input[0].set_value((start, end)).run()
+    assert len(app.dataframe) == 1
+
+    app.session_state["removed_skus"] = (removed,)
+    app.run()
+
+    assert warning in app.warning[0].value
+    _assert_no_report(app)
+
+    app.date_input[0].set_value((end, end)).run()
+    assert app.dataframe[0].value["SKU Code"].tolist() == ["SYNTH-END"]
 
 
 def test_consolidated_summary_sg_loader_uses_only_the_sg_market_context(monkeypatch):
@@ -578,17 +447,3 @@ def test_consolidated_summary_sg_loader_uses_only_the_sg_market_context(monkeypa
     )
     assert contexts == [SHOPEE_SG, SHOPEE_SG]
     assert calls == ["order_created", "payout"]
-
-
-def test_cross_platform_filters_use_the_component_calendar_instead_of_native_date_inputs():
-    from src.invoice_app.ui import cross_platform_product_summary as summary_ui
-
-    source = Path(summary_ui.__file__).read_text(encoding="utf-8")
-
-    assert (
-        'date_type_col, platform_col, from_date_col, to_date_col, all_dates_col = st.columns('
-        in source
-    )
-    assert '"Date range"' in source
-    assert "available_payout_date_picker(" in source
-    assert "st.date_input(" not in source

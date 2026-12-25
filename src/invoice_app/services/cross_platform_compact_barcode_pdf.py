@@ -87,6 +87,12 @@ def _compact_row(row) -> CompactBarcodeRow:
         discount_given=row.discount_amount,
         amount=row.amount,
     )
+    if single_component and not has_physical_bundle:
+        # The PDF uses the component for scan instructions. Keep the existing
+        # pricing decision above and expose the same scan facts at row level.
+        multiplier = None
+        scan_quantity = single_component.scan_quantity(row.quantity)
+        bundle_status = BundleStatus.NORMAL if scan_quantity is not None else BundleStatus.REVIEW_REQUIRED
     component_allocations = (
         allocate_pos_component_financials(
             components=components,
