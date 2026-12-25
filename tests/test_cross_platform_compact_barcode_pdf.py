@@ -504,3 +504,54 @@ def test_json_uses_shared_compact_report_and_exact_pos_quantities_and_money():
     assert (manual["identifier"], manual["barcode"], manual["scan_quantity"]) == ("000123", None, 1)
     assert (review["barcode"], review["units_per_listing_item"], review["scan_quantity"]) == (None, None, None)
     assert "source_items" not in payload
+
+
+def test_json_pos_sale_quantities_and_money_reconcile_without_double_counting():
+    D = Decimal
+    rows = (
+        _row(1, quantity=3, unit_price=D("10.00"), discount_amount=D("4.25"), amount=D("25.75")),
+        _row(2, quantity=2, unit_price=D("10.00"), discount_amount=D("-5.00"), amount=D("25.00")),
+        _row(3, quantity=3, unit_price=D("10.00"), discount_amount=D("-1.00"), amount=D("31.00")),
+        _row(4, quantity=2, unit_price=D("6.00"), discount_amount=D("3.00"), amount=D("9.00"),
+             resolve_sku="9555208010555-2;9555208010678"),
+        _row(5, quantity=1, unit_price=D("10.00"), discount_amount=D("-0.01"), amount=D("10.01"),
+             resolve_sku="9555208010555;9555208010678;9555208010562"),
+        _row(6, quantity=2, unit_price=D("8.00"), discount_amount=D("0.10"), amount=D("15.90"),
+             resolve_sku="NAV:000123"),
+        _row(7, quantity=1, unit_price=D("4.00"), discount_amount=D("0.00"), amount=D("4.00"),
+             sku_code="INVALID", resolve_sku_warning="Conflicting mapping"),
+    )
+    exported = json.loads(export_cross_platform_compact_barcode_json(_summary(*rows)))["rows"]
+    for row, source in zip(exported, rows, strict=True):
+        assert D(row["original_sales"]) == source.original_sales
+        assert D(row["discount_given"]) == source.discount_amount
+        assert D(row["amount"]) == source.amount
+        assert D(row["original_sales"]) - D(row["discount_given"]) == D(row["amount"])
+        assert row["report_quantity"] == source.quantity
+
+    normal, override, rounding, bundle, signed_bundle, manual, conflict = exported
+    assert normal["effective_scan_quantity"] == 3
+    assert normal["price_status"] == "NOT_REQUIRED"
+    assert D(normal["unit_price"]) * normal["effective_scan_quantity"] - D(normal["discount_given"]) == D("25.75")
+    assert override["price_status"] == "OVERRIDE_REQUIRED"
+    assert D(override["pos_override_unit_price"]) * override["effective_scan_quantity"] == D("25.00")
+    assert rounding["price_status"] == "ROUNDING_REVIEW_REQUIRED"
+    assert rounding["pos_override_unit_price"] is None
+    assert [c["scan_quantity"] for c in bundle["pos_components"]] == [4, 2]
+    assert [D(a["amount"]) for a in bundle["pos_component_allocations"]] == [D("6.00"), D("3.00")]
+    assert [c["scan_quantity"] for c in signed_bundle["pos_components"]] == [1, 1, 1]
+    assert [D(a["amount"]) for a in signed_bundle["pos_component_allocations"]] == [D("3.35"), D("3.33"), D("3.33")]
+    for packed in (bundle, signed_bundle):
+        assert packed["price_status"] == "BUNDLE_PRICE_REVIEW_REQUIRED"
+        assert sum(a["pos_quantity"] for a in packed["pos_component_allocations"]) == sum(
+            c["scan_quantity"] for c in packed["pos_components"]
+        )
+        for field in ("original_sales", "discount_given", "amount"):
+            assert sum(D(a[field]) for a in packed["pos_component_allocations"]) == D(packed[field])
+        assert all(D(a["original_sales"]) - D(a["discount_given"]) == D(a["amount"])
+                   for a in packed["pos_component_allocations"])
+    assert manual["pos_components"][0]["identifier"] == "000123"
+    assert manual["barcode_status"] == "UNAVAILABLE"
+    assert conflict["barcode_status"] == "UNAVAILABLE" and conflict["resolve_sku_warning"]
+    assert not conflict["pos_components"]
+    assert sum(D(row["amount"]) for row in exported) == D("120.66")

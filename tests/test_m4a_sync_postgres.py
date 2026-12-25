@@ -39,7 +39,8 @@ def market_batch(context, subtotal='12.00'):
 def test_sync_exact_parity_atomic_commit_and_rollback(engine, context):
     repo = PostgresFullOrderCurrentRepository(engine=engine, market_context=context)
     market = context.key.value
-    assert repo.sync(market_batch(context)).new_count == 1
+    batch = market_batch(context)
+    assert repo.sync(replace(batch, orders=(replace(batch.orders[0], order_status="Shipped"),))).new_count == 1
     legacy = read_order_financial_projections(market_context=context, full_order_repository=repo,
         statement_reader=PostgresStatementRepository(engine=engine, persisted_platform=context.persisted_platform))
     expected = fact_from_projection(legacy[0])
@@ -54,7 +55,7 @@ def test_sync_exact_parity_atomic_commit_and_rollback(engine, context):
         assert connection.execute(text('SELECT count(*) FROM analysis_financial_fact_pending WHERE market=:market'), {'market': market}).scalar_one() == 0
         other = SHOPEE_SG.key.value if market == SHOPEE_MY.key.value else SHOPEE_MY.key.value
         other_before = connection.execute(text('SELECT source_revision FROM analysis_financial_fact_revision WHERE market=:market'), {'market': other}).scalar_one()
-    assert repo.sync(market_batch(context, '11.00')).updated_count == 1
+    assert repo.sync(market_batch(context, '11.00')).status_only_count == 1
     with engine.connect() as connection:
         pending_before = connection.execute(text('SELECT count(*) FROM analysis_financial_fact_pending WHERE market=:market'), {'market': market}).scalar_one()
     with pytest.raises(RuntimeError, match='forced rollback'):

@@ -39,7 +39,9 @@ def _repository() -> PostgresFullOrderCurrentRepository:
     return PostgresFullOrderCurrentRepository(engine=engine)
 
 
-def _batch(*, subtotal: str = "12.00", items: int = 2, resolve_sku: str = "") -> FullOrderCurrentBatch:
+def _batch(
+    *, subtotal: str = "12.00", items: int = 2, resolve_sku: str = "", status: str = "Completed"
+) -> FullOrderCurrentBatch:
     current_items = tuple(
         FullOrderCurrentItem(
             market="shopee_my",
@@ -66,13 +68,13 @@ def _batch(*, subtotal: str = "12.00", items: int = 2, resolve_sku: str = "") ->
             FullOrderCurrentOrder(
                 market="shopee_my",
                 order_id="MY-PG-1",
-                order_status="Completed",
+                order_status=status,
                 order_created_date=date(2026, 10, 1),
                 source_file="real-my-full-order.xlsx",
                 snapshot_hash=full_order_snapshot_hash(
                     market="shopee_my",
                     order_id="MY-PG-1",
-                    order_status="Completed",
+                    order_status=status,
                     order_created_date=date(2026, 10, 1),
                     items=list(current_items),
                 ),
@@ -86,7 +88,7 @@ def _batch(*, subtotal: str = "12.00", items: int = 2, resolve_sku: str = "") ->
 
 def test_postgres_full_order_runtime_inserts_updates_and_reconstructs_deterministically() -> None:
     repository = _repository()
-    first = repository.sync(_batch(resolve_sku="stored-pos"))
+    first = repository.sync(_batch(resolve_sku="stored-pos", status="To Ship"))
 
     assert first.new_count == 1
     assert repository.has_order("MY-PG-1") is True
@@ -95,10 +97,10 @@ def test_postgres_full_order_runtime_inserts_updates_and_reconstructs_determinis
     assert snapshot.items[0].unit_price == Decimal("6.00")
     assert snapshot.items[0].resolve_sku == "stored-pos"
 
-    replay = repository.sync(_batch(resolve_sku="changed-by-replay"))
+    replay = repository.sync(_batch(resolve_sku="changed-by-replay", status="To Ship"))
     assert replay.unchanged_count == 1
 
-    changed = repository.sync(_batch(subtotal="11.00", resolve_sku="new-pm-value"))
+    changed = repository.sync(_batch(subtotal="11.00", resolve_sku="new-pm-value", status="To Ship"))
     assert changed.updated_count == 1
     after = repository.read_snapshot()
     assert after.items[0].product_subtotal == Decimal("11.00")
@@ -106,12 +108,14 @@ def test_postgres_full_order_runtime_inserts_updates_and_reconstructs_determinis
     assert after.items[0].resolve_sku == "stored-pos"
 
 
-def test_postgres_full_order_runtime_fails_closed_before_removing_an_existing_item() -> None:
+def test_postgres_full_order_runtime_flags_removal_of_a_locked_item() -> None:
     repository = _repository()
     repository.sync(_batch(items=2))
 
-    with pytest.raises(HistoricalInvoiceStorageError, match="would delete"):
-        repository.sync(_batch(subtotal="11.00", items=1))
+    incoming = _batch(subtotal="11.00", items=1)
+    result = repository.sync(incoming)
+    assert result == repository.classify(incoming)
+    assert len(result.conflicts) == 1 and not result.has_writes
 
     assert len(repository.read_snapshot().items) == 2
 

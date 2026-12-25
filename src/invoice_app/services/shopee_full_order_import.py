@@ -101,8 +101,7 @@ def review_shopee_full_order_upload(
             preview = repository.classify(replace(batch, issues=()))
             expected = {(order.market, order.order_id) for order in batch.orders}
             actual = {(decision.market, decision.order_id) for decision in preview.decisions}
-            if (actual != expected or len(preview.decisions) != len(expected)
-                or preview.new_count + preview.updated_count + preview.unchanged_count != len(expected)):
+            if actual != expected or len(preview.decisions) != len(expected) or preview.retained_count:
                 raise ValueError("Full Order classification is incomplete.")
         else:
             preview = FullOrderSyncResult(decisions=())

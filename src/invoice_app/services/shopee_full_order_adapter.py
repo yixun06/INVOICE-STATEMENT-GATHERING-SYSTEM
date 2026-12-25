@@ -8,7 +8,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
 import json
-from typing import Callable
+from typing import Callable, Sequence
 
 from src.invoice_app.parsers.shopee_full_order_parser import (
     ParsedShopeeFullOrder,
@@ -285,7 +285,7 @@ def full_order_snapshot_hash(
     order_id: str,
     order_status: str,
     order_created_date: date,
-    items: list[FullOrderCurrentItem],
+    items: Sequence[FullOrderCurrentItem],
 ) -> str:
     """Hash only durable Order and Item facts; provenance never affects identity."""
 
@@ -295,10 +295,7 @@ def full_order_snapshot_hash(
         "order_status": order_status,
         "order_created_date": order_created_date.isoformat(),
         "items": [
-            _full_order_snapshot_item(
-                item,
-                include_resolve_sku=market == MarketKey.SHOPEE_SG.value,
-            )
+            _full_order_snapshot_item(item)
             for item in sorted(items, key=lambda item: item.item_index)
         ],
     }
@@ -306,12 +303,8 @@ def full_order_snapshot_hash(
     return sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def _full_order_snapshot_item(
-    item: FullOrderCurrentItem,
-    *,
-    include_resolve_sku: bool,
-) -> dict[str, str | int]:
-    payload: dict[str, str | int] = {
+def _full_order_snapshot_item(item: FullOrderCurrentItem) -> dict[str, str | int]:
+    return {
         "item_index": item.item_index,
         "source_parent_sku": item.source_parent_sku,
         "source_seller_sku": item.source_seller_sku,
@@ -320,10 +313,15 @@ def _full_order_snapshot_item(
         "product_name": item.product_name,
         "variation": item.variation,
         "quantity": item.quantity,
-        "unit_price": format(item.unit_price.quantize(Decimal("0.01")), ".2f"),
-        "product_subtotal": format(item.product_subtotal.quantize(Decimal("0.01")), ".2f"),
+        "unit_price": _snapshot_decimal(item.unit_price),
+        "product_subtotal": _snapshot_decimal(item.product_subtotal),
         "return_refund_status": item.return_refund_status,
+        "resolve_sku": item.resolve_sku,
     }
-    if include_resolve_sku:
-        payload["resolve_sku"] = item.resolve_sku
-    return payload
+
+
+def _snapshot_decimal(value: Decimal) -> str:
+    if value.is_zero():
+        return "0"
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text

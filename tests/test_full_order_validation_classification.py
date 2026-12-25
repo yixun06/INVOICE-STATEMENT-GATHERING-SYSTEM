@@ -26,7 +26,7 @@ class Repository:
 
 
 def _source():
-    base = list(_rows()[0])
+    base = list(_rows("To Ship")[0])
     rows = []
     for order_id in ("NEW", "UPDATED", "UNCHANGED", "REVIEW"):
         row = base.copy()
@@ -35,7 +35,7 @@ def _source():
             row[4] = row[6] = "MISSING"
             row[5] = "Unknown item"
         rows.append(row)
-    rows.append(base.copy()[:0] + list(_rows()[1]))
+    rows.append(list(_rows("To Ship")[1]))
     rows[-1][0] = "REVIEW"
     rows.append(list(rows[3]))
     return _workbook_bytes(rows)
@@ -46,11 +46,17 @@ def test_complete_orders_classified_once_with_blocked_multi_item_order(mode, exp
     source = _source()
     parsed = parse_shopee_full_order(source, source_filename="test.xlsx", market=SHOPEE_MY)
     batch = adapt_shopee_full_order(parsed, product_master=_master())
-    stored = []
-    for order in batch.orders:
-        if mode == "unchanged" or (mode == "mixed" and order.order_id != "NEW"):
-            stored.append(replace(order, snapshot_hash="changed" if mode == "mixed" and order.order_id == "UPDATED" else order.snapshot_hash))
-    repo = Repository(FullOrderCurrentSnapshot(tuple(stored), ()))
+    stored = tuple(
+        order for order in batch.orders
+        if mode == "unchanged" or (mode == "mixed" and order.order_id != "NEW")
+    )
+    stored_ids = {order.order_id for order in stored}
+    items = tuple(
+        replace(item, quantity=item.quantity + 1)
+        if mode == "mixed" and item.order_id == "UPDATED" else item
+        for item in batch.items if item.order_id in stored_ids
+    )
+    repo = Repository(FullOrderCurrentSnapshot(stored, items))
     review = review_shopee_full_order_upload(source, source_filename="test.xlsx", market=SHOPEE_MY, product_master=_master(), repository=repo)
     counts = (review.sync_preview.new_count, review.sync_preview.updated_count, review.sync_preview.unchanged_count)
     assert counts == expected

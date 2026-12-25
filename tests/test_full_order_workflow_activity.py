@@ -2,6 +2,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.invoice_app.repositories.shopee_full_order_current_repository import (
+    FullOrderSyncDecision, FullOrderSyncResult, FullOrderSyncStatus,
+)
 from src.invoice_app.services.workflow_navigation import (
     ALLOWED_ACTIVITY_NAMES,
     begin_workflow_activity,
@@ -71,10 +74,14 @@ class _FakeStreamlit:
         pass
 
 
+def _new_result():
+    return FullOrderSyncResult((FullOrderSyncDecision("shopee_my", "ORDER-1", FullOrderSyncStatus.NEW),))
+
+
 def _ready_review():
     return SimpleNamespace(
         ready=True,
-        sync_preview=SimpleNamespace(new_count=1, updated_count=0, unchanged_count=0),
+        sync_preview=_new_result(),
     )
 
 
@@ -101,7 +108,7 @@ def _configure_full_order_sync(monkeypatch, *, commit):
 
 
 def test_full_order_sync_reuses_existing_processing_activity_and_clears_on_success(monkeypatch):
-    result = SimpleNamespace(new_count=1, updated_count=0, unchanged_count=0)
+    result = _new_result()
     fake, invalidations = _configure_full_order_sync(
         monkeypatch, commit=lambda *_args, **_kwargs: result
     )
@@ -222,7 +229,7 @@ def test_full_order_validation_displays_listing_resolve_sku_separately(monkeypat
     )
     review = SimpleNamespace(
         ready=True,
-        sync_preview=SimpleNamespace(new_count=1, updated_count=0, unchanged_count=0),
+        sync_preview=_new_result(),
         current_batch=SimpleNamespace(items=(item,), issues=()),
         parsed=SimpleNamespace(order_ids=("ORDER-1",), dimension_fallback_used=False),
     )
@@ -272,9 +279,7 @@ def test_completed_full_order_sync_starts_a_clean_next_upload_without_reusing_re
             "data_import_step": 5,
             "batch_id": "july",
             "full_order_review": object(),
-            "full_order_sync_result": SimpleNamespace(
-                new_count=1, updated_count=0, unchanged_count=0
-            ),
+            "full_order_sync_result": _new_result(),
             "full_order_uploader_version": 2,
             "full_order_uploader_2": object(),
         }
@@ -300,9 +305,7 @@ def test_completed_full_order_sync_starts_a_clean_next_upload_without_reusing_re
 
 def test_completed_full_order_sync_keeps_success_state_when_review_was_cleared(monkeypatch):
     fake = _FakeStreamlit()
-    fake.session_state["full_order_sync_result"] = SimpleNamespace(
-        new_count=1, updated_count=0, unchanged_count=0
-    )
+    fake.session_state["full_order_sync_result"] = _new_result()
     monkeypatch.setattr(data_import, "st", fake)
     monkeypatch.setattr(data_import, "_full_order_review", lambda: None)
 
@@ -311,6 +314,27 @@ def test_completed_full_order_sync_keeps_success_state_when_review_was_cleared(m
     assert fake.successes == ["Full Order current sync complete."]
     assert fake.warnings == []
     assert fake.errors == []
+
+
+def test_completed_full_order_sync_reports_partial_status_progress_and_held_orders(monkeypatch):
+    fake = _FakeStreamlit()
+    fake.session_state["full_order_sync_result"] = FullOrderSyncResult((
+        FullOrderSyncDecision("shopee_my", "ADVANCED", FullOrderSyncStatus.STATUS_ONLY,
+                              "Shipped", "Completed", ("Item details differ.",)),
+        FullOrderSyncDecision("shopee_sg", "HELD", FullOrderSyncStatus.CONFLICT,
+                              "Shipped", "Cancelled", ("Incoming status is not forward.",)),
+    ))
+    monkeypatch.setattr(data_import, "st", fake)
+
+    data_import._render_full_order_review_and_sync()
+
+    assert fake.warnings and not fake.successes
+    assert fake.metrics["Status Only"] == 1
+    assert fake.metrics["Updated"] == 0
+    assert fake.metrics["Need Review"] == 2
+    assert [(row["Order ID"], row["Outcome"]) for row in fake.dataframes[0]] == [
+        ("ADVANCED", "Status updated only"), ("HELD", "Retained for review"),
+    ]
 
 
 def test_stale_full_order_completed_step_returns_to_upload_without_a_review():

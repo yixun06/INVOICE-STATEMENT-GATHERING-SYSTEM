@@ -68,3 +68,26 @@ def test_genuine_mismatch_rolls_back_entire_transaction(monkeypatch):
         repository.sync(_batch())
     state = repository.read_snapshot()
     assert not state.orders and not state.items
+
+
+def test_status_only_readback_mismatch_rolls_back_and_skips_fact_hook(monkeypatch):
+    repository = _repository()
+    shipped = _batch(status="Shipped")
+    repository.sync(shipped)
+    before = repository.read_snapshot()
+    original = repository._read_snapshot
+    calls = 0
+
+    def drift(connection):
+        nonlocal calls
+        calls += 1
+        snapshot = original(connection)
+        if calls == 2:
+            return replace(snapshot, orders=(replace(snapshot.orders[0], snapshot_hash="wrong hash"),))
+        return snapshot
+
+    monkeypatch.setattr(repository, "_read_snapshot", drift)
+    monkeypatch.setattr(repository, "_sync_disposable_fact_after_commit", lambda: pytest.fail("fact hook ran"))
+    with pytest.raises(HistoricalInvoiceStorageError, match="readback did not match"):
+        repository.sync(_batch(status="Completed"))
+    assert repository.read_snapshot() == before

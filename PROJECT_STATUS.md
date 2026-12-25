@@ -43,6 +43,43 @@ data remains read-only comparison/audit evidence.
 
 ## Current System State
 
+### Full Order Current shipment lock — locally verified (2026-12-25)
+
+- Product Owner confirmed at 16:13 MYT that Consolidated Product Summary
+  PDF and JSON supply actual POS sales and inventory deductions. Full Order
+  Current locks the first validated shipped snapshot for each Shopee MY or SG
+  order. A direct move from To Ship to Completed locks the incoming snapshot.
+  Existing recognized shipped orders use their currently persisted facts.
+- New orders and validated updates before shipment follow the normal import
+  flow without enabling deletion of existing item identities. The first shipment
+  takes the validated incoming product facts with the existing MY Listing-maintained
+  Resolve SKU preserved (SG uses its validated mapping). The lock protects the creation date, original line identities
+  and order, SKU/NAV, Resolve SKU, quantities, prices, subtotals, derived
+  discounts, and return/refund metadata.
+- Shipping, Shipped, and To Receive form one in-transit stage. Delivered,
+  Order Received (including recognized refund-window notices), and Completed
+  are forward stages. A safe forward update changes only status and the
+  hash of retained persisted facts. An item mismatch remains visible even
+  when the status advances. Changes to creation date or return/refund
+  evidence, stale or unsupported transitions, and a missing stored shipment
+  line set require review and hold the status.
+- Preview and commit use the same policy for PostgreSQL and legacy Sheets.
+  Both writers verify the intended snapshot on readback. PostgreSQL keeps
+  its existing pending/revision and post-commit fact hook for status updates.
+  Missing-only sync remains append-only. The separate historical migration utility
+  is unchanged and is not part of the ongoing upload workflow.
+- Statement remains independently authoritative. Report eligibility stays
+  on the existing report rules. Previously overwritten shipment facts
+  remain as stored. Automatic restock, return reversal, historical export
+  reclassification, backfill, and data repair are outside this change.
+- Offline verification passed 289 tests with 27 skips and two deselections.
+  Both deselections are legacy Product Summary navigation tests that also
+  fail at `39454f2`. After tightening the no-deletion and MY mapping guard,
+  188 targeted tests passed. A fresh PostgreSQL 16 container with empty
+  synthetic data passed both opt-in MY/SG source-revision and pending-trigger
+  cases. The exact isolated M5 search path was set only in the test process.
+  Container cleaned up; no existing database or service changed.
+
 ### PYTHON_RUNTIME_DEPENDENCIES - VERIFIED / UNCHECKPOINTED
 
 - `requirements.txt` remains the sole dependency manifest and now explicitly
@@ -944,7 +981,16 @@ Focused alignment evidence for `678cd06`: 82 tests, staged-import checks, `py_co
 
 ## Recent Execution History
 
-- Date: 2027-01-02. Task: Consolidated Product Summary range picker and JSON parity. State: local implementation verified. The native range picker enforces committed endpoints, and the Compact report exposes the scan quantity used by the PDF when Resolve SKU overrides a seller SKU suffix. Verification used synthetic AppTest and report fixtures. The initial focused run passed 83 tests, and 35 affected tests passed after the final changes. Browser interaction and deployment are unverified. The changes are unstaged on `feature/consolidated-product-json-export` at `df363eb`. UAT2 and schema writes were zero. The scope requires no further business decision.
+- 2026-12-25. Implemented the approved Full Order shipment lock with
+  per-order review and safe status-only progression. Offline suite passed
+  289 tests with 27 skips and two separately reproduced baseline failures
+  excluded. Local changes on `feature/consolidated-product-json-export`
+  at `39454f2`. No checkpoint or deployment. UAT2 and schema writes
+  were zero. Two isolated real PostgreSQL trigger tests passed after scope
+  tightening. Synthetic JSON POS data reconciled seven rows to RM120.66.
+  No real POS entry or server deployment performed.
+
+- Date: 2026-12-25. Task: Consolidated Product Summary range picker and JSON parity. State: local implementation verified. The native range picker enforces committed endpoints, and the Compact report exposes the scan quantity used by the PDF when Resolve SKU overrides a seller SKU suffix. Verification used synthetic AppTest and report fixtures. The initial focused run passed 83 tests, and 35 affected tests passed after the final changes. The local synthetic browser confirmed year menu and actual cross-year JSON download. Deployment remains unverified. The changes are committed locally at `39454f2` on `feature/consolidated-product-json-export`. UAT2 and schema writes were zero. The scope requires no further business decision.
 
 - Date: 2026-11-02; Task: MY canonical free-gift zero USOLF; State: IMPLEMENTED / PRODUCT OWNER UAT PENDING; Outcome: exact resolved SKU `5000000-free gift` authorizes MY numeric zero regardless of listing name; candidate consensus and SG isolation remain in force. Verification: focused resolver and Full Order tests; Git: fix branch, not merged; UAT2 write delta: 0; Schema delta: 0; Decision required: NO; Next: Product Owner UAT before merge or deployment.
 
