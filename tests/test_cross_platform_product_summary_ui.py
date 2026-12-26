@@ -301,12 +301,22 @@ def test_cross_platform_rejects_non_committed_endpoints(summary_app, selected):
     _assert_no_report(app)
 
 
-def test_cross_platform_rejects_a_reversed_range(summary_app):
+def test_cross_platform_reversed_picker_range_is_safe(summary_app):
     app = summary_app
     app.date_input[0].set_value((date(2027, 1, 2), date(2026, 12, 31))).run()
 
-    assert [error.value for error in app.error] == ["From Date must be on or before To Date."]
-    _assert_no_report(app)
+    assert app.exception == []
+    # Some Streamlit versions normalize the range before returning it to the app.
+    # If the reversed value reaches our guard it must reject it; otherwise the
+    # normalized calendar range must yield exactly the two in-range products.
+    if app.error:
+        assert [error.value for error in app.error] == ["From Date must be on or before To Date."]
+        _assert_no_report(app)
+    else:
+        assert app.date_input[0].value == (date(2026, 12, 31), date(2027, 1, 2))
+        assert app.dataframe[0].value["SKU Code"].tolist() == ["SYNTH-END", "SYNTH-START"]
+        assert app.metric[-1].value == "RM 18.00"
+        assert len(app.get("download_button")) == 2
 
 
 def test_cross_platform_platform_and_basis_switches_clear_selected_ranges(summary_app):
