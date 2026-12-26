@@ -62,6 +62,7 @@ def test_new_update_missing_and_noop(engine, context, monkeypatch):
     market = context.key.value
     other = SHOPEE_SG.key.value if context == SHOPEE_MY else SHOPEE_MY.key.value
     batch = batch_for(context); identity = batch.orders[0].order_id
+    batch = replace(batch, orders=(replace(batch.orders[0], order_status="Shipped"),))
     with engine.connect() as c: other_before = state(c, other)
     component_queries = []
     def observe(_c, _cursor, sql, params, _ctx, _many):
@@ -80,20 +81,26 @@ def test_new_update_missing_and_noop(engine, context, monkeypatch):
     with engine.connect() as c:
         after_new = state(c, market)
         assert after_new[1] == after_new[2] and not after_new[3] and state(c, other) == other_before
-    assert parity(engine, context, repo, identity).order_created_date == date(2026, 10, 1)
+    before_fact = parity(engine, context, repo, identity)
+    assert before_fact.order_created_date == date(2026, 10, 1)
     calls = []
     with monkeypatch.context() as m:
         m.setattr(fact_sync, 'sync_test_facts', lambda *args: calls.append(True))
         assert repo.sync(batch).unchanged_count == 1
         assert repo.sync_missing_only(batch).new_count == 0
     with engine.connect() as c: assert not calls and state(c, market) == after_new
-    updated = batch_for(context, identity, date(2026, 10, 2))
-    assert repo.sync(updated).updated_count == 1
-    assert parity(engine, context, repo, identity).order_created_date == date(2026, 10, 2)
+    updated = batch_for(context, identity)
+    assert repo.sync(updated).status_only_count == 1
+    assert next(order for order in repo.read_snapshot().orders if order.order_id == identity).order_status == "Completed"
+    assert parity(engine, context, repo, identity) == before_fact
+    with engine.connect() as c:
+        after_status = state(c, market)
+        assert after_status[1] == after_new[1] + 1 == after_status[2]
+        assert not after_status[3] and state(c, other) == other_before
     addition = batch_for(context)
     mixed = replace(batch, orders=updated.orders + addition.orders, items=updated.items + addition.items)
     assert repo.sync_missing_only(mixed).new_count == 1
-    assert parity(engine, context, repo, identity).order_created_date == date(2026, 10, 2)
+    assert parity(engine, context, repo, identity).order_created_date == date(2026, 10, 1)
     assert parity(engine, context, repo, addition.orders[0].order_id).order_created_date == date(2026, 10, 1)
     with engine.connect() as c:
         final = state(c, market)

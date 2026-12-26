@@ -18,9 +18,10 @@ from src.invoice_app.services.cross_platform_product_summary import (
     CrossPlatformReportingSnapshot,
     build_cross_platform_product_summary,
     cross_platform_backend_available,
+    pos_export_summary,
 )
-from src.invoice_app.services.cross_platform_product_summary_barcode_table_export import (
-    export_cross_platform_product_summary_barcode_table_pdf,
+from src.invoice_app.services.cross_platform_compact_barcode_json import (
+    export_cross_platform_compact_barcode_json,
 )
 from src.invoice_app.services.cross_platform_compact_barcode_pdf import (
     export_cross_platform_compact_barcode_pdf,
@@ -29,10 +30,6 @@ from src.invoice_app.services.uat2_data_settings import (
     configured_uat2_data_settings,
 )
 from src.invoice_app.services.market_context import SHOPEE_MY, resolve_market_context
-from src.invoice_app.ui.available_payout_date_calendar import (
-    available_payout_date_picker,
-    component_date_value,
-)
 from src.invoice_app.utils.monetary import format_currency, streamlit_currency_format
 
 
@@ -49,13 +46,9 @@ PRODUCT_SUMMARY_COLUMNS = (
     "Amount",
 )
 
-_FROM_DATE_CALENDAR_KEY = "cross_platform_reporting_from_date_calendar"
-_TO_DATE_CALENDAR_KEY = "cross_platform_reporting_to_date_calendar"
+_DATE_RANGE_KEY = "cross_platform_reporting_date_range"
 _DATE_SCOPE_KEY = "cross_platform_reporting_date_scope"
 _PLATFORM_KEY = "cross_platform_reporting_platform"
-_LEGACY_FROM_PAYOUT_CALENDAR_KEY = "cross_platform_reporting_from_payout_calendar"
-_LEGACY_TO_PAYOUT_CALENDAR_KEY = "cross_platform_reporting_to_payout_calendar"
-_LEGACY_ALL_DATES_KEY = "cross_platform_reporting_all_dates"
 _CUSTOM_DATE_RANGE = "Selected dates"
 _ALL_DATES_RANGE = "All dates"
 
@@ -93,16 +86,10 @@ def clear_cross_platform_reporting_snapshot_cache() -> None:
 def render_cross_platform_product_summary(
     snapshot: CrossPlatformReportingSnapshot | None = None,
 ) -> None:
-    """Render one source snapshot; its final rowset drives both table and PDF."""
+    """Render one source snapshot; its final rowset drives the table, JSON and Compact PDF."""
 
     st.title("Consolidated Product Summary")
-    (
-        date_type,
-        platform,
-        all_dates,
-        from_date_col,
-        to_date_col,
-    ) = _render_platform_filter()
+    date_type, platform, all_dates, date_range_col = _render_platform_filter()
     if not cross_platform_backend_available(platform):
         st.info(f"{platform} Consolidated Product Summary is not configured yet.")
         return
@@ -117,20 +104,13 @@ def render_cross_platform_product_summary(
         st.error(f"Consolidated Product Summary is unavailable: {error}")
         return
 
-    date_range = _render_date_filters(
-        source,
-        platform=platform,
-        date_type=date_type,
-        all_dates=all_dates,
-        from_date_col=from_date_col,
-        to_date_col=to_date_col,
-    )
+    with date_range_col:
+        date_range = _render_date_filters(
+            source, platform=platform, date_type=date_type, all_dates=all_dates
+        )
     if date_range is None:
         return
     from_date, to_date = date_range
-    if from_date is not None and to_date is not None and from_date > to_date:
-        st.error("From Date must be on or before To Date.")
-        return
     try:
         summary = build_cross_platform_product_summary(
             source,
@@ -143,6 +123,9 @@ def render_cross_platform_product_summary(
         st.error(f"Consolidated Product Summary is unavailable: {error}")
         return
 
+    # The weekly POS report includes To Ship and only excludes cancellations.
+    # Use the same filtered summary for dashboard, table and both export formats.
+    summary = pos_export_summary(summary)
     summary_frame = _summary_frame(summary)
     currency_code = summary.currency_code
     _render_summary_dashboard(summary_frame, currency_code=currency_code)
@@ -182,11 +165,11 @@ def render_cross_platform_product_summary(
         height=320,
     )
     st.download_button(
-        "Consolidated Product Summary Barcode Table PDF",
-        export_cross_platform_product_summary_barcode_table_pdf(summary),
-        file_name="consolidated-product-summary.pdf",
-        mime="application/pdf",
-        icon=":material/picture_as_pdf:",
+        "Export as JSON File",
+        export_cross_platform_compact_barcode_json(summary),
+        file_name="consolidated-product-summary-compact-barcode.json",
+        mime="application/json",
+        icon=":material/data_object:",
         type="primary",
     )
     st.download_button(
@@ -199,8 +182,8 @@ def render_cross_platform_product_summary(
 
 
 def _render_platform_filter():
-    date_type_col, platform_col, from_date_col, to_date_col, all_dates_col = st.columns(
-        5,
+    date_type_col, platform_col, date_range_col, all_dates_col = st.columns(
+        (1, 1, 2, 1),
         gap="small",
     )
     with date_type_col:
@@ -209,7 +192,6 @@ def _render_platform_filter():
             tuple(CrossPlatformDateType),
             format_func=lambda value: value.value,
             key="cross_platform_reporting_date_type",
-            on_change=_clear_date_calendar_selection,
         )
         st.caption(f"Current view: {date_type.value}")
     with platform_col:
@@ -219,17 +201,15 @@ def _render_platform_filter():
             "Platform",
             PLATFORM_OPTIONS,
             key=_PLATFORM_KEY,
-            on_change=_clear_date_calendar_selection,
         )
     with all_dates_col:
         date_scope = st.selectbox(
             "Date range",
             (_CUSTOM_DATE_RANGE, _ALL_DATES_RANGE),
             key=_DATE_SCOPE_KEY,
-            on_change=_clear_date_calendar_selection,
         )
         all_dates = date_scope == _ALL_DATES_RANGE
-    return date_type, platform, all_dates, from_date_col, to_date_col
+    return date_type, platform, all_dates, date_range_col
 
 
 def _render_date_filters(
@@ -238,81 +218,54 @@ def _render_date_filters(
     platform: str,
     date_type: CrossPlatformDateType,
     all_dates: bool,
-    from_date_col,
-    to_date_col,
 ) -> tuple[date, date] | None:
     options = snapshot.available_dates(platform, date_type)
-    _clear_invalid_date_calendar_selection(options)
-    default_from = options[0] if options and all_dates else None
-    default_to = options[-1] if options and all_dates else None
-    with from_date_col:
-        from_date = available_payout_date_picker(
-            label="From Date",
-            allowed_dates=options,
-            value=default_from,
-            key=_FROM_DATE_CALENDAR_KEY,
-            disabled=not options or all_dates,
-            scope_id=f"{platform}:{date_type.name}",
-            on_value_change=_activate_date_filter,
-        )
-    to_options = (
-        options
-        if all_dates
-        else tuple(
-            candidate
-            for candidate in options
-            if from_date is None or candidate > from_date
-        )
-    )
-    _clear_invalid_to_date_selection(to_options)
-    with to_date_col:
-        to_date = available_payout_date_picker(
-            label="To Date",
-            allowed_dates=to_options,
-            value=default_to,
-            key=_TO_DATE_CALENDAR_KEY,
-            disabled=not to_options or all_dates,
-            scope_id=f"{platform}:{date_type.name}",
-            align_end=True,
-            on_value_change=_activate_date_filter,
-        )
+    key = f"{_DATE_RANGE_KEY}_{platform}_{date_type.name}"
     if not options:
+        st.date_input("From Date / To Date", value=(), key=f"{key}_empty", disabled=True)
         st.info(f"No {date_type.calendar_label}s are available for the selected platform.")
         return None
+
+    minimum, maximum = options[0], options[-1]
     if all_dates:
-        return options[0], options[-1]
-    if from_date is None or to_date is None:
-        st.caption(f"Select a valid From and To {date_type.calendar_label}.")
+        # Key the displayed full interval by its bounds so a refresh also updates the widget.
+        st.date_input(
+            "From Date / To Date", value=(minimum, maximum), min_value=minimum, max_value=maximum,
+            key=f"{key}_all_{minimum}_{maximum}", disabled=True,
+        )
+        return minimum, maximum
+
+    previous_range = st.session_state.get(key, ())
+    selected = st.date_input(
+        "From Date / To Date", value=(), min_value=minimum, max_value=maximum, key=key,
+    )
+    if previous_range and not selected:
+        st.warning("The previous range is outside the available dates. Select a new range.")
+        return None
+    if not isinstance(selected, tuple):
+        return None
+
+    # Streamlit limits the calendar's bounds. The committed date set can have gaps within them.
+    available = set(options)
+    missing = dict.fromkeys(day for day in selected if day not in available)
+    if missing:
+        replacements = ", ".join(
+            f"{day.isoformat()} (nearest committed date: {min(options, key=lambda option: abs(option - day))})"
+            for day in missing
+        )
+        st.warning(
+            f"No committed {date_type.calendar_label} for {replacements}. "
+            "Choose start and end dates with committed records."
+        )
+        return None
+    if len(selected) != 2:
+        st.caption("Select a start and end date. Select the same day twice for a one-day report.")
+        return None
+    from_date, to_date = selected
+    if from_date > to_date:
+        st.error("From Date must be on or before To Date.")
         return None
     return from_date, to_date
-
-
-def _clear_date_calendar_selection() -> None:
-    st.session_state.pop(_FROM_DATE_CALENDAR_KEY, None)
-    st.session_state.pop(_TO_DATE_CALENDAR_KEY, None)
-    st.session_state.pop(_LEGACY_FROM_PAYOUT_CALENDAR_KEY, None)
-    st.session_state.pop(_LEGACY_TO_PAYOUT_CALENDAR_KEY, None)
-    st.session_state.pop(_LEGACY_ALL_DATES_KEY, None)
-
-
-def _activate_date_filter() -> None:
-    st.session_state[_DATE_SCOPE_KEY] = _CUSTOM_DATE_RANGE
-
-
-def _clear_invalid_date_calendar_selection(options: tuple[date, ...]) -> None:
-    allowed = set(options)
-    selected = (
-        component_date_value(st.session_state.get(_FROM_DATE_CALENDAR_KEY)),
-        component_date_value(st.session_state.get(_TO_DATE_CALENDAR_KEY)),
-    )
-    if any(candidate is not None and candidate not in allowed for candidate in selected):
-        _clear_date_calendar_selection()
-
-
-def _clear_invalid_to_date_selection(options: tuple[date, ...]) -> None:
-    selected = component_date_value(st.session_state.get(_TO_DATE_CALENDAR_KEY))
-    if selected is not None and selected not in set(options):
-        st.session_state.pop(_TO_DATE_CALENDAR_KEY, None)
 
 
 def _summary_frame(summary) -> pd.DataFrame:

@@ -22,9 +22,9 @@ from src.invoice_app.repositories.google_sheets_historical_invoice_repository im
 from src.invoice_app.repositories.shopee_full_order_current_repository import (
     FullOrderCurrentSnapshot,
     FullOrderSyncResult,
+    FullOrderSyncStatus,
     _classify,
-    _classify_missing_only,
-    _merged_snapshot,
+    _plan_sync,
     _same_snapshot,
 )
 from src.invoice_app.services.application_commit_lock import (
@@ -112,16 +112,10 @@ class PostgresFullOrderCurrentRepository:
         self._assert_syncable(batch)
         with self._commit_lock.acquire(), self._engine.begin() as connection:
             before = self._read_snapshot(connection)
-            result = _classify(batch, before)
-            if result.new_count == 0 and result.updated_count == 0:
+            result, planned = _plan_sync(batch, before)
+            if not result.has_writes:
                 return result
-            expected = _canonical_snapshot(_merged_snapshot(before, batch, result))
-            removed = _identity_set(before.items) - _identity_set(expected.items)
-            if removed:
-                raise HistoricalInvoiceStorageError(
-                    "PostgreSQL Full Order sync would delete existing item identities; "
-                    "manual recovery is required."
-                )
+            expected = _canonical_snapshot(planned)
             self._write_expected(connection, before, expected, result)
             after = self._read_snapshot(connection)
             if not _same_postgres_snapshot(after, expected):
@@ -137,23 +131,10 @@ class PostgresFullOrderCurrentRepository:
         self._assert_syncable(batch)
         with self._commit_lock.acquire(), self._engine.begin() as connection:
             before = self._read_snapshot(connection)
-            result = _classify_missing_only(batch, before)
-            existing = {(row.market, row.order_id) for row in before.orders}
-            additions = tuple(
-                row for row in batch.orders if (row.market, row.order_id) not in existing
-            )
-            if not additions:
+            result, planned = _plan_sync(batch, before, missing_only=True)
+            if not result.has_writes:
                 return result
-            addition_keys = {(row.market, row.order_id) for row in additions}
-            addition_items = tuple(
-                row for row in batch.items if (row.market, row.order_id) in addition_keys
-            )
-            expected = _canonical_snapshot(
-                FullOrderCurrentSnapshot(
-                    orders=before.orders + additions,
-                    items=before.items + addition_items,
-                )
-            )
+            expected = _canonical_snapshot(planned)
             self._write_expected(connection, before, expected, result)
             if not _same_postgres_snapshot(self._read_snapshot(connection), expected):
                 raise HistoricalInvoiceStorageError(
@@ -205,35 +186,42 @@ class PostgresFullOrderCurrentRepository:
         expected: FullOrderCurrentSnapshot,
         result: FullOrderSyncResult,
     ) -> None:
-        changed = {
-            (decision.market, decision.order_id)
+        decisions = {
+            (decision.market, decision.order_id): decision.status
             for decision in result.decisions
-            if decision.status.value in {"NEW", "UPDATED"}
         }
-        existing_orders = {(row.market, row.order_id) for row in before.orders}
-        existing_items = _identity_set(before.items)
+        existing_items = {
+            (row.market, row.order_id, row.item_index): row for row in before.items
+        }
         new_orders: list[dict[str, object]] = []
         new_items: list[dict[str, object]] = []
         for order in expected.orders:
-            identity = (order.market, order.order_id)
-            if identity not in changed:
-                continue
-            values = _order_values(order)
-            if identity in existing_orders:
+            status = decisions.get((order.market, order.order_id))
+            if status is FullOrderSyncStatus.NEW:
+                new_orders.append(_order_values(order))
+            elif status in {FullOrderSyncStatus.UPDATED, FullOrderSyncStatus.STATUS_ONLY}:
+                values = (
+                    {"order_status": order.order_status, "snapshot_hash": order.snapshot_hash}
+                    if status is FullOrderSyncStatus.STATUS_ONLY else _order_values(order)
+                )
                 connection.execute(
                     update(PgOrder)
                     .where(PgOrder.market == order.market, PgOrder.order_id == order.order_id)
                     .values(**values)
                 )
-            else:
-                new_orders.append(values)
+
+        expected_item_keys = {(item.market, item.order_id, item.item_index) for item in expected.items}
+        if existing_items.keys() - expected_item_keys:
+            raise HistoricalInvoiceStorageError(
+                "PostgreSQL Full Order sync would delete existing item identities; manual recovery is required."
+            )
         for item in expected.items:
-            order_identity = (item.market, item.order_id)
             identity = (item.market, item.order_id, item.item_index)
-            if order_identity not in changed:
+            existing = existing_items.get(identity)
+            if item == existing:
                 continue
             values = _item_values(item)
-            if identity in existing_items:
+            if existing is not None:
                 connection.execute(
                     update(PgItem)
                     .where(
@@ -272,10 +260,6 @@ def _canonical_snapshot(snapshot: FullOrderCurrentSnapshot) -> FullOrderCurrentS
             sorted(snapshot.items, key=lambda row: (row.market, row.order_id, row.item_index))
         ),
     )
-
-
-def _identity_set(rows: tuple[FullOrderCurrentItem, ...]) -> set[tuple[str, str, int]]:
-    return {(row.market, row.order_id, row.item_index) for row in rows}
 
 
 def _canonical_money(value: object) -> Decimal | None:

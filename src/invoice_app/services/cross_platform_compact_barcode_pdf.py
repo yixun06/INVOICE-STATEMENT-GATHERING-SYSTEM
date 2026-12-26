@@ -19,6 +19,7 @@ from src.invoice_app.services.compact_barcode_pdf import (
 from src.invoice_app.services.resolve_sku import parse_resolve_sku
 from src.invoice_app.services.cross_platform_product_summary import (
     CrossPlatformProductSummary,
+    pos_export_summary,
 )
 from src.invoice_app.utils.monetary import format_currency
 
@@ -28,6 +29,7 @@ def build_cross_platform_compact_barcode_report(
 ) -> CompactBarcodeReport:
     """Adapt one already-filtered final rowset without querying or regrouping it."""
 
+    summary = pos_export_summary(summary)
     rows = tuple(_compact_row(row) for row in summary.product_rows)
     total_original_sales = sum((row.original_sales for row in summary.product_rows), Decimal("0.00"))
     total_discount_given = sum((row.discount_amount for row in summary.product_rows), Decimal("0.00"))
@@ -87,6 +89,12 @@ def _compact_row(row) -> CompactBarcodeRow:
         discount_given=row.discount_amount,
         amount=row.amount,
     )
+    if single_component and not has_physical_bundle:
+        # The PDF uses the component for scan instructions. Keep the existing
+        # pricing decision above and expose the same scan facts at row level.
+        multiplier = None
+        scan_quantity = single_component.scan_quantity(row.quantity)
+        bundle_status = BundleStatus.NORMAL if scan_quantity is not None else BundleStatus.REVIEW_REQUIRED
     component_allocations = (
         allocate_pos_component_financials(
             components=components,

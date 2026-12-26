@@ -62,9 +62,7 @@ PLATFORM_OPTIONS = CROSS_PLATFORM_OPTIONS
 CROSS_PLATFORM_INCLUDED_PERSISTED_PLATFORMS = frozenset(
     context.persisted_platform for context in CROSS_PLATFORM_MARKET_CONTEXTS
 )
-SHOPEE_ORDER_CREATED_EXCLUDED_STATUSES = frozenset(
-    {"TO_SHIP", "CANCELLED"}
-)
+SHOPEE_ORDER_CREATED_EXCLUDED_STATUSES = frozenset({"CANCELLED"})
 
 
 class CrossPlatformDateType(str, Enum):
@@ -114,6 +112,7 @@ class CommittedReportingItem:
     order_created_date: date | None = None
     amount: Decimal | None = None
     resolve_sku: str | None = None
+    full_order_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -480,6 +479,23 @@ def build_cross_platform_product_summary(
     )
 
 
+def pos_export_summary(summary: CrossPlatformProductSummary) -> CrossPlatformProductSummary:
+    """Keep every non-cancelled committed order, including To Ship.
+
+    Weekly POS posting uses the selected order date range once, so waiting for
+    shipment would omit orders from a closed week. Reaggregate only if a
+    cancellation is present in an explicitly supplied reporting summary.
+    The Full Order ingestion validation and shipment locks remain independent.
+    """
+    eligible = tuple(
+        item for item in summary.source_items
+        if not _is_excluded_order_created_status(item.full_order_status or "")
+    )
+    if eligible == summary.source_items:
+        return summary
+    return replace(summary, source_items=eligible, product_rows=_aggregate_product_rows(eligible))
+
+
 def _reporting_item(
     item: CanonicalInvoiceItem, order: CanonicalInvoiceOrder
 ) -> CommittedReportingItem:
@@ -834,6 +850,7 @@ def _full_order_current_reporting_items_from_snapshot(
                 order_created_date=order.order_created_date,
                 amount=subtotal,
                 resolve_sku=_text(item.resolve_sku) or None,
+                full_order_status=order.order_status,
             )
         )
     return tuple(eligible)
@@ -853,10 +870,12 @@ def _normalize_order_created_exclusion_status(order_status: str) -> str:
 
     normalized = " ".join(_text(order_status).split())
     exclusion_statuses = {
-        "to ship": "TO_SHIP",
+        "cancel": "CANCELLED",
         "cancelled": "CANCELLED",
+        "canceled": "CANCELLED",
     }
     return exclusion_statuses.get(normalized.casefold(), normalized)
+
 def _direct_full_order_amounts(
     items: Sequence[CommittedReportingItem],
 ) -> tuple[CommittedReportingItem, ...]:

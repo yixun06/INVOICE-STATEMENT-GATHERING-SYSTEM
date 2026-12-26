@@ -128,11 +128,11 @@ def _master(*, nav="5001", resolve_sku=None):
     )
 
 
-def _rows():
+def _rows(status="Completed"):
     return [
         (
             "ORDER-1",
-            "Completed",
+            status,
             "",
             "2026-09-10 12:30",
             "PARENT-1",
@@ -145,7 +145,7 @@ def _rows():
         ),
         (
             "ORDER-1",
-            "Completed",
+            status,
             "",
             "2026-09-10 12:30",
             "PARENT-2",
@@ -892,15 +892,15 @@ def _batch(rows=None, *, now=None, product_master=None):
     )
 
 
-def test_sync_is_idempotent_replaces_all_items_and_keeps_absent_orders():
+def test_sync_is_idempotent_updates_pre_shipment_items_and_keeps_absent_orders():
     gateway = _Gateway()
     repository = ShopeeFullOrderCurrentRepository(
         spreadsheet_id="uat2", gateway=gateway
     )
-    original = _batch()
+    original = _batch(_rows("To Ship"))
 
     first = repository.sync(original)
-    second = repository.sync(_batch(now=datetime(2026, 10, 17, tzinfo=timezone.utc)))
+    second = repository.sync(_batch(_rows("To Ship"), now=datetime(2026, 10, 17, tzinfo=timezone.utc)))
 
     assert [decision.status for decision in first.decisions] == [FullOrderSyncStatus.NEW]
     assert [decision.status for decision in second.decisions] == [
@@ -912,24 +912,28 @@ def test_sync_is_idempotent_replaces_all_items_and_keeps_absent_orders():
     other_row[0] = "ORDER-2"
     repository.sync(_batch([tuple(other_row)]))
 
-    changed = list(_rows()[0])
+    changed = list(_rows("To Ship")[0])
     changed[9] = "9.50"
-    changed_result = repository.sync(_batch([tuple(changed)]))
+    changed_result = repository.sync(_batch([tuple(changed), _rows("To Ship")[1]]))
     snapshot = repository.read_snapshot()
 
     assert changed_result.decisions[0].status is FullOrderSyncStatus.UPDATED
     assert {order.order_id for order in snapshot.orders} == {"ORDER-1", "ORDER-2"}
     order_1_items = [item for item in snapshot.items if item.order_id == "ORDER-1"]
-    assert len(order_1_items) == 1
+    assert len(order_1_items) == 2
     assert order_1_items[0].product_subtotal == Decimal("9.50")
     assert any(item.order_id == "ORDER-2" for item in snapshot.items)
+    # Do not let a partial upload implicitly delete the second item.
+    missing_line = repository.sync(_batch([tuple(changed)]))
+    assert missing_line.conflicts and not missing_line.has_writes
+    assert repository.read_snapshot() == snapshot
 
 
 def test_same_workbook_reimport_is_updated_when_my_usolf_price_changes():
     gateway = _Gateway()
     repository = ShopeeFullOrderCurrentRepository(spreadsheet_id="uat2", gateway=gateway)
     parsed = parse_shopee_full_order(
-        _workbook_bytes([_rows()[0]]), source_filename="full-order.xlsx", market=SHOPEE_MY
+        _workbook_bytes([_rows("To Ship")[0]]), source_filename="full-order.xlsx", market=SHOPEE_MY
     )
     old_master = ProductPriceMaster.from_rows(
         [_master().records[0].__dict__ | {"unit_price_usolf": Decimal("6.50")}]
@@ -945,7 +949,7 @@ def test_same_workbook_reimport_is_updated_when_my_usolf_price_changes():
     assert repository.read_snapshot().items[0].unit_price == Decimal("7.75")
 
 
-def test_reupload_preserves_stored_resolve_sku_when_listing_value_changes():
+def test_shipped_reupload_flags_changed_listing_resolve_sku():
     gateway = _Gateway()
     repository = ShopeeFullOrderCurrentRepository(spreadsheet_id="uat2", gateway=gateway)
     parsed = parse_shopee_full_order(
@@ -959,11 +963,12 @@ def test_reupload_preserves_stored_resolve_sku_when_listing_value_changes():
         adapt_shopee_full_order(parsed, product_master=_master(resolve_sku="NAV:5001438"))
     )
 
-    assert result.unchanged_count == 1
+    assert result.conflicts[0].status is FullOrderSyncStatus.CONFLICT
+    assert gateway.write_count == 1
     assert repository.read_snapshot().items[0].resolve_sku == "9555208010555-2"
 
 
-def test_reupload_preserves_a_stored_blank_resolve_sku_without_backfilling_it():
+def test_shipped_reupload_flags_backfill_of_a_stored_blank_resolve_sku():
     gateway = _Gateway()
     repository = ShopeeFullOrderCurrentRepository(spreadsheet_id="uat2", gateway=gateway)
     parsed = parse_shopee_full_order(
@@ -975,14 +980,15 @@ def test_reupload_preserves_a_stored_blank_resolve_sku_without_backfilling_it():
         adapt_shopee_full_order(parsed, product_master=_master(resolve_sku="NAV:5001438-3"))
     )
 
-    assert result.unchanged_count == 1
+    assert result.conflicts[0].status is FullOrderSyncStatus.CONFLICT
+    assert gateway.write_count == 1
     assert repository.read_snapshot().items[0].resolve_sku == ""
 
 
-def test_sg_reupload_refreshes_same_row_resolve_sku_without_changing_my_behavior():
+def test_sg_to_ship_reupload_refreshes_same_row_resolve_sku():
     gateway = _Gateway()
     repository = ShopeeFullOrderCurrentRepository(spreadsheet_id="sg-current", gateway=gateway)
-    row = list(_rows()[0])
+    row = list(_rows("To Ship")[0])
     row[-1] = "SG"
     parsed = parse_shopee_full_order(
         _workbook_bytes([row]), source_filename="sg-full-order.xlsx", market=SHOPEE_SG
@@ -1003,14 +1009,14 @@ def test_updated_reupload_preserves_raw_existing_resolve_sku_when_listing_is_una
     gateway = _Gateway()
     repository = ShopeeFullOrderCurrentRepository(spreadsheet_id="uat2", gateway=gateway)
     original = parse_shopee_full_order(
-        _workbook_bytes([_rows()[0]]), source_filename="full-order.xlsx", market=SHOPEE_MY
+        _workbook_bytes([_rows("To Ship")[0]]), source_filename="full-order.xlsx", market=SHOPEE_MY
     )
     stored_value = " 9555208010555-2;\nNAV:5001438-3; MANUAL-A-01 "
     repository.sync(
         adapt_shopee_full_order(original, product_master=_master(resolve_sku=stored_value))
     )
 
-    changed = list(_rows()[0])
+    changed = list(_rows("To Ship")[0])
     changed[9] = "9.50"
     updated = parse_shopee_full_order(
         _workbook_bytes([tuple(changed)]),
@@ -1030,11 +1036,11 @@ def test_updated_reupload_preserves_a_stored_blank_resolve_sku_without_backfilli
     gateway = _Gateway()
     repository = ShopeeFullOrderCurrentRepository(spreadsheet_id="uat2", gateway=gateway)
     original = parse_shopee_full_order(
-        _workbook_bytes([_rows()[0]]), source_filename="full-order.xlsx", market=SHOPEE_MY
+        _workbook_bytes([_rows("To Ship")[0]]), source_filename="full-order.xlsx", market=SHOPEE_MY
     )
     repository.sync(adapt_shopee_full_order(original, product_master=_master()))
 
-    changed = list(_rows()[0])
+    changed = list(_rows("To Ship")[0])
     changed[9] = "9.50"
     updated = parse_shopee_full_order(
         _workbook_bytes([tuple(changed)]),

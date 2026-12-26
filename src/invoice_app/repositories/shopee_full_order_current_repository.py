@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
+import re
 from typing import Any, Mapping, Sequence
 
 from src.invoice_app.repositories.google_sheets_historical_invoice_repository import (
@@ -16,10 +18,13 @@ from src.invoice_app.services.application_commit_lock import (
     APPLICATION_COMMIT_LOCK,
     ApplicationCommitLock,
 )
+from src.invoice_app.services.market_context import MarketKey
+from src.invoice_app.services.resolve_sku import ResolveSkuParseStatus, parse_resolve_sku
 from src.invoice_app.services.shopee_full_order_adapter import (
     FullOrderCurrentBatch,
     FullOrderCurrentItem,
     FullOrderCurrentOrder,
+    full_order_snapshot_hash,
 )
 from src.invoice_app.services.uat2_persistence_schema import (
     SHOPEE_FULL_ORDER_CURRENT_ITEMS_HEADERS,
@@ -32,7 +37,9 @@ from src.invoice_app.services.uat2_persistence_schema import (
 class FullOrderSyncStatus(str, Enum):
     NEW = "NEW"
     UPDATED = "UPDATED"
+    STATUS_ONLY = "STATUS_ONLY"
     UNCHANGED = "UNCHANGED"
+    CONFLICT = "CONFLICT"
     RETAINED = "RETAINED"
 
 
@@ -41,6 +48,9 @@ class FullOrderSyncDecision:
     market: str
     order_id: str
     status: FullOrderSyncStatus
+    current_status: str = ""
+    incoming_status: str = ""
+    review_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -56,8 +66,20 @@ class FullOrderSyncResult:
         return sum(item.status is FullOrderSyncStatus.UPDATED for item in self.decisions)
 
     @property
+    def status_only_count(self) -> int:
+        return sum(item.status is FullOrderSyncStatus.STATUS_ONLY for item in self.decisions)
+
+    @property
     def unchanged_count(self) -> int:
         return sum(item.status is FullOrderSyncStatus.UNCHANGED for item in self.decisions)
+
+    @property
+    def conflicts(self) -> tuple[FullOrderSyncDecision, ...]:
+        return tuple(item for item in self.decisions if item.review_reasons)
+
+    @property
+    def has_writes(self) -> bool:
+        return bool(self.new_count or self.updated_count or self.status_only_count)
 
     @property
     def retained_count(self) -> int:
@@ -82,7 +104,7 @@ class FullOrderCurrentSnapshot:
 
 
 class ShopeeFullOrderCurrentRepository:
-    """Replace uploaded Order-ID snapshots while leaving absent orders untouched."""
+    """Synchronize market-scoped snapshots with shipment protection."""
 
     def __init__(
         self,
@@ -117,13 +139,9 @@ class ShopeeFullOrderCurrentRepository:
             )
         with self._commit_lock.acquire():
             before = self.read_snapshot()
-            result = _classify(batch, before)
-            if all(
-                decision.status is FullOrderSyncStatus.UNCHANGED
-                for decision in result.decisions
-            ):
+            result, expected = _plan_sync(batch, before)
+            if not result.has_writes:
                 return result
-            expected = _merged_snapshot(before, batch, result)
             sheet_ids = self._gateway.read_sheet_ids(
                 self._spreadsheet_id,
                 (
@@ -162,13 +180,14 @@ class ShopeeFullOrderCurrentRepository:
                     previous_rows=order_rows,
                     width=len(SHOPEE_FULL_ORDER_CURRENT_ORDERS_HEADERS),
                 ),
-                _replace_data_request(
+            )
+            if expected.items != before.items:
+                requests += (_replace_data_request(
                     sheet_ids[SHOPEE_FULL_ORDER_CURRENT_ITEMS_TAB],
                     tuple(_serialize_item(item) for item in expected.items),
                     previous_rows=item_rows,
                     width=len(SHOPEE_FULL_ORDER_CURRENT_ITEMS_HEADERS),
-                ),
-            )
+                ),)
             try:
                 self._gateway.batch_update(self._spreadsheet_id, requests)
             except Exception as error:
@@ -197,23 +216,11 @@ class ShopeeFullOrderCurrentRepository:
             )
         with self._commit_lock.acquire():
             before = self.read_snapshot()
-            result = _classify_missing_only(batch, before)
-            additions = tuple(
-                order
-                for order in batch.orders
-                if (order.market, order.order_id)
-                not in {(existing.market, existing.order_id) for existing in before.orders}
-            )
-            if not additions:
+            result, expected = _plan_sync(batch, before, missing_only=True)
+            if not result.has_writes:
                 return result
-            addition_keys = {(order.market, order.order_id) for order in additions}
-            addition_items = tuple(
-                item for item in batch.items if (item.market, item.order_id) in addition_keys
-            )
-            expected = FullOrderCurrentSnapshot(
-                orders=before.orders + additions,
-                items=before.items + addition_items,
-            )
+            additions = expected.orders[len(before.orders):]
+            addition_items = expected.items[len(before.items):]
             sheet_ids = self._gateway.read_sheet_ids(
                 self._spreadsheet_id,
                 (
@@ -276,88 +283,215 @@ class ShopeeFullOrderCurrentRepository:
 def _classify(
     batch: FullOrderCurrentBatch, snapshot: FullOrderCurrentSnapshot
 ) -> FullOrderSyncResult:
+    result, _ = _plan_sync(batch, snapshot)
+    return result
+
+
+# Shopee's canonical dispatched/received/completed statuses. In-transit labels
+# describe the same stage, so switching between them is not forward progress.
+_SHIPPED_STAGE = {
+    "shipping": 1,
+    "shipped": 1,
+    "to receive": 1,
+    "delivered": 2,
+    "order received": 3,
+    "completed": 4,
+}
+
+
+def _order_status_key(value: str) -> str:
+    status = " ".join(value.casefold().split())
+    if re.fullmatch(
+        r"order received(?:, but buyer can raise return/refund|; refund window) until \d{4}-\d{2}-\d{2}",
+        status,
+    ):
+        return "order received"
+    return status
+
+
+def shipment_stage(value: str) -> int:
+    """Positive shipment predicate for Full Order sync and shipment locking."""
+    return _SHIPPED_STAGE.get(_order_status_key(value), 0)
+
+
+_PRE_SHIPMENT_STATUSES = frozenset({"to ship", "cancelled", "canceled"})
+
+
+def _item_product_identity(item: FullOrderCurrentItem) -> tuple[str, ...]:
+    """Never treat the mutable workbook line index as a product identity."""
+    return tuple(value.strip() for value in (
+        item.source_parent_sku, item.source_seller_sku, item.resolved_seller_sku,
+        item.nav, item.product_name, item.variation,
+    ))
+
+
+def _my_pre_shipment_mappings(
+    stored_items: Sequence[FullOrderCurrentItem],
+    raw_incoming_items: Sequence[FullOrderCurrentItem],
+) -> tuple[tuple[FullOrderCurrentItem, ...], tuple[str, ...]]:
+    """Keep an old mapping only when the actual product identity matches."""
+    by_identity = defaultdict(set)
+    by_index = {item.item_index: item for item in stored_items}
+    for item in stored_items:
+        by_identity[_item_product_identity(item)].add(item.resolve_sku)
+    result = []
+    reasons = []
+    for item in raw_incoming_items:
+        identity = _item_product_identity(item)
+        old_mappings = by_identity.get(identity, set())
+        if len(old_mappings) == 1:
+            item = replace(item, resolve_sku=next(iter(old_mappings)))
+        elif len(old_mappings) > 1:
+            reasons.append(f"Item {item.item_index}: stored product identity has conflicting POS mappings; review required.")
+        elif item.item_index in by_index:
+            # An old line was replaced by another product. A validated current
+            # Listing mapping is required; never inherit the previous barcode.
+            components = parse_resolve_sku(item.resolve_sku)
+            if (not components or item.resolve_sku_warning or any(
+                component.status is ResolveSkuParseStatus.REVIEW_REQUIRED for component in components
+            )):
+                reasons.append(f"Item {item.item_index}: product identity changed without a confirmed current Listing POS mapping; review required.")
+        result.append(replace(item, resolve_sku_warning=None))
+    return tuple(result), tuple(reasons)
+
+
+def _plan_sync(
+    batch: FullOrderCurrentBatch, before: FullOrderCurrentSnapshot, *, missing_only: bool = False
+) -> tuple[FullOrderSyncResult, FullOrderCurrentSnapshot]:
     if not batch.syncable:
         raise HistoricalInvoiceStorageError(
             "Shopee Full Order current sync validation is not complete."
         )
-    existing_orders = {(order.market, order.order_id): order for order in snapshot.orders}
-    existing_items = snapshot.items_by_identity()
+    final_orders = {(order.market, order.order_id): order for order in before.orders}
+    existing_items = before.items_by_identity()
     batch_items = FullOrderCurrentSnapshot(batch.orders, batch.items).items_by_identity()
+    batch_orders = {(order.market, order.order_id) for order in batch.orders}
+    if (
+        len(batch_orders) != len(batch.orders)
+        or batch_orders != batch_items.keys()
+        or len({(item.market, item.order_id, item.item_index) for item in batch.items}) != len(batch.items)
+    ):
+        raise HistoricalInvoiceStorageError("Full Order sync requires complete, unique order and item identities.")
     decisions = []
+    item_changes = {}
     for order in batch.orders:
         identity = (order.market, order.order_id)
-        existing = existing_orders.get(identity)
-        if existing is None:
-            status = FullOrderSyncStatus.NEW
-        elif existing.snapshot_hash == order.snapshot_hash:
-            status = FullOrderSyncStatus.UNCHANGED
-        else:
-            status = FullOrderSyncStatus.UPDATED
-        decisions.append(FullOrderSyncDecision(order.market, order.order_id, status))
-    return FullOrderSyncResult(tuple(decisions))
-
-
-def _classify_missing_only(
-    batch: FullOrderCurrentBatch, snapshot: FullOrderCurrentSnapshot
-) -> FullOrderSyncResult:
-    existing = {(order.market, order.order_id) for order in snapshot.orders}
-    return FullOrderSyncResult(
-        tuple(
-            FullOrderSyncDecision(
-                order.market,
-                order.order_id,
-                FullOrderSyncStatus.RETAINED
-                if (order.market, order.order_id) in existing
-                else FullOrderSyncStatus.NEW,
-            )
-            for order in batch.orders
-        )
-    )
-
-
-def _merged_snapshot(
-    before: FullOrderCurrentSnapshot,
-    batch: FullOrderCurrentBatch,
-    result: FullOrderSyncResult,
-) -> FullOrderCurrentSnapshot:
-    incoming_orders = {(order.market, order.order_id): order for order in batch.orders}
-    incoming_items = FullOrderCurrentSnapshot(batch.orders, batch.items).items_by_identity()
-    status = {
-        (decision.market, decision.order_id): decision.status
-        for decision in result.decisions
-    }
-    final_orders = list(before.orders)
-    order_position = {
-        (order.market, order.order_id): index for index, order in enumerate(final_orders)
-    }
-    final_items = list(before.items)
-    for identity, incoming in incoming_orders.items():
-        if status[identity] in {FullOrderSyncStatus.UNCHANGED, FullOrderSyncStatus.RETAINED}:
+        existing = final_orders.get(identity)
+        if missing_only and existing is not None:
+            decisions.append(FullOrderSyncDecision(*identity, FullOrderSyncStatus.RETAINED))
             continue
-        if identity in order_position:
-            final_orders[order_position[identity]] = incoming
-        else:
-            order_position[identity] = len(final_orders)
-            final_orders.append(incoming)
-        existing_items = {
-            item.item_index: item
-            for item in final_items
-            if (item.market, item.order_id) == identity
-        }
-        final_items = [
-            item for item in final_items if (item.market, item.order_id) != identity
-        ]
-        final_items.extend(
-            replace(item, resolve_sku=existing_items[item.item_index].resolve_sku)
-            if item.market != "shopee_sg" and item.item_index in existing_items
-            else item
-            for item in incoming_items.get(identity, ())
+        stored_items = existing_items.get(identity, ())
+        incoming_items = tuple(
+            replace(item, resolve_sku_warning=None) for item in batch_items[identity]
         )
-    item_order = {identity: index for identity, index in order_position.items()}
-    final_items.sort(
-        key=lambda item: (item_order[(item.market, item.order_id)], item.item_index)
+        incoming_status = _order_status_key(order.order_status)
+        reasons = ()
+        if existing is not None and (current_stage := shipment_stage(existing.order_status)):
+            status, reasons = _review_shipped_order(
+                existing, order, current_stage, incoming_status, stored_items, incoming_items
+            )
+        elif incoming_status not in _PRE_SHIPMENT_STATUSES and not shipment_stage(order.order_status):
+            status = FullOrderSyncStatus.CONFLICT
+            reasons = ("Unrecognized order status; shipment eligibility requires manual review.",)
+        elif existing is None:
+            status = FullOrderSyncStatus.NEW
+        elif {item.item_index for item in stored_items} - {item.item_index for item in incoming_items}:
+            # Preserve the existing PostgreSQL no-deletion boundary even before shipment.
+            status = FullOrderSyncStatus.CONFLICT
+            reasons = ("Incoming lines would remove an existing item identity; manual review is required.",)
+        else:
+            # SG continues to use validated incoming mappings. MY may retain
+            # manual Listing mappings only for the same product identity.
+            if order.market == MarketKey.SHOPEE_MY.value:
+                incoming_items, reasons = _my_pre_shipment_mappings(
+                    stored_items, batch_items[identity]
+                )
+            status = (
+                FullOrderSyncStatus.CONFLICT if reasons else
+                FullOrderSyncStatus.UNCHANGED
+                if (existing.order_status, existing.order_created_date, stored_items)
+                == (order.order_status, order.order_created_date, incoming_items)
+                else FullOrderSyncStatus.UPDATED
+            )
+
+        decisions.append(FullOrderSyncDecision(
+            *identity, status, existing.order_status if existing else "", order.order_status, reasons
+        ))
+        if status in {FullOrderSyncStatus.NEW, FullOrderSyncStatus.UPDATED}:
+            final_orders[identity] = _with_snapshot_hash(order, incoming_items)
+            if incoming_items != stored_items:
+                item_changes[identity] = incoming_items
+        elif status is FullOrderSyncStatus.STATUS_ONLY:
+            final_orders[identity] = _with_snapshot_hash(
+                replace(existing, order_status=order.order_status), stored_items
+            )
+
+    if not item_changes:
+        return FullOrderSyncResult(tuple(decisions)), FullOrderCurrentSnapshot(
+            tuple(final_orders.values()), before.items
+        )
+    final_items = []
+    replaced = set()
+    for item in before.items:
+        identity = (item.market, item.order_id)
+        if identity not in item_changes:
+            final_items.append(item)
+        elif identity not in replaced:
+            final_items.extend(item_changes[identity])
+            replaced.add(identity)
+    for identity, items in item_changes.items():
+        if identity not in replaced:
+            final_items.extend(items)
+    return FullOrderSyncResult(tuple(decisions)), FullOrderCurrentSnapshot(
+        tuple(final_orders.values()), tuple(final_items)
     )
-    return FullOrderCurrentSnapshot(tuple(final_orders), tuple(final_items))
+
+
+def _review_shipped_order(
+    existing: FullOrderCurrentOrder,
+    incoming: FullOrderCurrentOrder,
+    current_stage: int,
+    incoming_status: str,
+    stored_items: tuple[FullOrderCurrentItem, ...],
+    incoming_items: tuple[FullOrderCurrentItem, ...],
+) -> tuple[FullOrderSyncStatus, tuple[str, ...]]:
+    reasons = []
+    date_changed = incoming.order_created_date != existing.order_created_date
+    if date_changed:
+        reasons.append("Order creation date differs from the locked shipment.")
+    if incoming_items != stored_items:
+        reasons.append("Item lines or product details differ from the locked shipment.")
+    refund_changed = _refund_signals(incoming_items) != _refund_signals(stored_items)
+    if refund_changed:
+        reasons.append("Return/refund evidence changed after shipment.")
+    if not stored_items:
+        reasons.append("Stored shipment has no item lines.")
+    incoming_stage = _SHIPPED_STAGE.get(incoming_status, 0)
+    if incoming_stage > current_stage:
+        if date_changed or refund_changed or not stored_items:
+            return FullOrderSyncStatus.CONFLICT, tuple(reasons)
+        return FullOrderSyncStatus.STATUS_ONLY, tuple(reasons)
+    if incoming_status != _order_status_key(existing.order_status):
+        reasons.append("Incoming status is not a recognized forward shipment transition.")
+    return (FullOrderSyncStatus.CONFLICT, tuple(reasons)) if reasons else (
+        FullOrderSyncStatus.UNCHANGED, ()
+    )
+
+
+def _refund_signals(items: Sequence[FullOrderCurrentItem]) -> dict[int, str]:
+    return {item.item_index: item.return_refund_status for item in items if item.return_refund_status}
+
+
+def _with_snapshot_hash(
+    order: FullOrderCurrentOrder, items: Sequence[FullOrderCurrentItem]
+) -> FullOrderCurrentOrder:
+    return replace(order, snapshot_hash=full_order_snapshot_hash(
+        market=order.market,
+        order_id=order.order_id,
+        order_status=order.order_status,
+        order_created_date=order.order_created_date,
+        items=items,
+    ))
 
 
 def _append_data_request(
@@ -550,12 +684,7 @@ def _item_business_values(item: FullOrderCurrentItem) -> tuple[str, ...]:
 
 
 def _same_snapshot(left: FullOrderCurrentSnapshot, right: FullOrderCurrentSnapshot) -> bool:
-    return (
-        tuple(_serialize_order(order) for order in left.orders)
-        == tuple(_serialize_order(order) for order in right.orders)
-        and tuple(_serialize_item(item) for item in left.items)
-        == tuple(_serialize_item(item) for item in right.items)
-    )
+    return left == right
 
 
 def _serialize(value: Any) -> str:

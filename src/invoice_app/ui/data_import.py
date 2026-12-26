@@ -130,6 +130,7 @@ from ..services.shopee_full_order_import import (
     inspect_shopee_full_order_upload,
     review_shopee_full_order_upload,
 )
+from ..repositories.shopee_full_order_current_repository import FullOrderSyncResult, FullOrderSyncStatus
 from ..services.shopee_monthly_statement_service import (
     StagedShopeeMonthlyStatement,
 )
@@ -1408,10 +1409,12 @@ def _render_full_order_validation() -> None:
     issues = review.current_batch.issues
     ready = review.ready
     comparison_error = getattr(review, "comparison_error", None)
+    has_conflicts = bool(preview and preview.conflicts)
     render_authoritative_status(
-        title="Ready" if ready else "Needs Attention",
+        title=("Ready with Review Items" if has_conflicts else "Ready") if ready else "Needs Attention",
         message=(
-            "Full Order source, Product Master identity, and current-store preview passed."
+            ("Validated orders can sync. Review the protected shipment differences below."
+             if has_conflicts else "Full Order source, Product Master identity, and current-store preview passed.")
             if ready
             else comparison_error or "Resolve every Full Order Product Master or source issue before sync."
         ),
@@ -1419,18 +1422,11 @@ def _render_full_order_validation() -> None:
     )
     with st.container(horizontal=True):
         st.metric("Orders", len(review.parsed.order_ids), border=True)
-        st.metric("New", preview.new_count if preview else "Unavailable", border=True)
-        st.metric("Updated", preview.updated_count if preview else "Unavailable", border=True)
-        st.metric("Unchanged", preview.unchanged_count if preview else "Unavailable", border=True)
-        st.metric("Need Review", len({issue.order_id for issue in issues}), border=True)
-    st.caption(
-        "Only Order IDs present in this workbook are inserted or replaced. "
-        "Current orders absent from the workbook remain untouched."
-    )
+        _render_full_order_sync_metrics(preview, source_review_count=len({issue.order_id for issue in issues}))
+    _render_full_order_sync_conflicts(preview)
     if review.current_batch.items:
         st.caption(
-            "Resolve SKU is the Listing-maintained POS instruction. Source Seller SKU "
-            "and resolved Seller SKU remain unchanged."
+            "Incoming validated lines and Listing POS mappings from this upload."
         )
         st.dataframe(
             [
@@ -1463,7 +1459,7 @@ def _render_full_order_validation() -> None:
             ],
             hide_index=True,
         )
-    elif ready:
+    elif ready and not has_conflicts:
         st.success("No orders need review.")
     _render_next_step(
         "Continue to review sync",
@@ -4309,17 +4305,52 @@ def _render_review_and_commit_step() -> None:
         _render_source_summary(result)
 
 
+def _render_full_order_sync_metrics(
+    result: FullOrderSyncResult | None, *, source_review_count: int = 0
+) -> None:
+    st.metric("New", result.new_count if result else "Unavailable", border=True)
+    st.metric("Updated", result.updated_count if result else "Unavailable", border=True)
+    st.metric("Status Only", result.status_only_count if result else "Unavailable", border=True)
+    st.metric("Unchanged", result.unchanged_count if result else "Unavailable", border=True)
+    review_count = source_review_count + (len(result.conflicts) if result else 0)
+    st.metric("Need Review", review_count if result or source_review_count else "Unavailable", border=True)
+
+
+def _render_full_order_sync_conflicts(result: FullOrderSyncResult | None, *, committed: bool = False) -> None:
+    if result is None or not result.conflicts:
+        return
+    st.warning(
+        "Sync finished with orders needing review. Existing product facts were retained; new blocked orders were not imported."
+        if committed else "Review these orders. Unverified changes will not replace existing product facts."
+    )
+    st.dataframe(
+        [
+            {
+                "Market": decision.market,
+                "Order ID": decision.order_id,
+                "Stored status before sync": decision.current_status,
+                "Incoming status": decision.incoming_status,
+                "Outcome": (
+                    ("Status updated only" if committed else "Status-only update")
+                    if decision.status is FullOrderSyncStatus.STATUS_ONLY
+                    else "Retained for review" if decision.current_status else "Not imported; review required"
+                ),
+                "Reason": " ".join(decision.review_reasons),
+            }
+            for decision in result.conflicts
+        ],
+        hide_index=True,
+    )
+
+
 def _render_full_order_review_and_sync() -> None:
     completed = st.session_state.get("full_order_sync_result")
     if completed is not None:
-        st.success("Full Order current sync complete.", icon=":material/check_circle:")
+        if not completed.conflicts:
+            st.success("Full Order current sync complete.", icon=":material/check_circle:")
         with st.container(horizontal=True):
-            st.metric("New", completed.new_count, border=True)
-            st.metric("Updated", completed.updated_count, border=True)
-            st.metric("Unchanged", completed.unchanged_count, border=True)
-        st.caption(
-            "Canonical Invoice history was not overwritten. Re-uploading the same source creates no duplicates."
-        )
+            _render_full_order_sync_metrics(completed)
+        _render_full_order_sync_conflicts(completed, committed=True)
         if st.button(
             "Upload another Full Order",
             type="primary",
@@ -4342,13 +4373,8 @@ def _render_full_order_review_and_sync() -> None:
         state="ready",
     )
     with st.container(horizontal=True):
-        st.metric("New", preview.new_count, border=True)
-        st.metric("Updated", preview.updated_count, border=True)
-        st.metric("Unchanged", preview.unchanged_count, border=True)
-    st.caption(
-        "Updated current Order IDs are replaced with their complete item snapshot. "
-        "Orders absent from this workbook are not deleted."
-    )
+        _render_full_order_sync_metrics(preview)
+    _render_full_order_sync_conflicts(preview)
     with st.container(horizontal=True):
         sync_clicked = st.button(
             "Sync Full Order current data",
@@ -4373,7 +4399,8 @@ def _render_full_order_review_and_sync() -> None:
             load_product_master=lambda: load_configured_product_price_master(context)[0],
             repository=settings.create_full_order_current_repository(),
         )
-        clear_cross_platform_reporting_snapshot_cache()
+        if result.has_writes:
+            clear_cross_platform_reporting_snapshot_cache()
         st.session_state.full_order_sync_result = result
     except (
         ValueError,

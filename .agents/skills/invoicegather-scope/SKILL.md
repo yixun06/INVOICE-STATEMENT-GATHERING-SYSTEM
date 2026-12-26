@@ -593,7 +593,7 @@ Payout Date -> committed Statement ORDER date selection
 -> exact market-scoped Full Order Orders / Items
 -> shared canonical Product Summary consolidation
 -> one final rowset
--> dashboard + table + barcode-table PDF
+-> dashboard + table + compact barcode PDF + JSON
 ```
 
 Current committed reporting scope is Shopee rows with the selected non-null
@@ -603,11 +603,29 @@ without payout evidence; `Payout Date` includes only rows with
 the selected date fact before aggregation. Do not claim a new platform adapter
 merely because it appears in a Platform filter option.
 
-- **Order Created status eligibility is market-neutral.** Shopee MY and Shopee
-  SG use the same exact normalized predicate: exclude only `To Ship` and
-  `Cancelled`; every other status, including `Canceled`, retains the existing
-  shared inclusion behavior. Do not add SG-specific status normalization or
-  allowlists.
+- **Consolidated Product Summary eligibility is market-neutral (PO decision
+  2026-12-26).** Shopee MY and SG include every non-cancelled committed Full
+  Order in the selected date scope, including `To Ship`. Exclude exact
+  cancellation equivalents (`Cancel`, `Cancelled`, `Canceled`, ignoring case
+  and surrounding whitespace) before date selection and aggregation. Do not
+  require shipment confirmation for POS exports: the weekly POS posting window
+  may already be closed before an order ships. Dashboard, table, compact barcode
+  PDF and JSON must use identical filtered rows. Payout Date still requires
+  committed Statement evidence. Keep upload validation, SKU identity protection
+  and first-shipment locks independent; no automatic POS reversal or historical
+  re-export is authorized.
+
+**Agent-ready JSON (PO decision 2026-12-26):** retain the shared Compact PDF
+source facts; add deterministic report/row IDs, explicit POS identifiers,
+physical quantities, exact Decimal-string proposed prices/discounts and net
+targets, review flags, and report controls. The Agent must never infer codes,
+round away discrepancies, merge shared barcodes, or post based on the file.
+Bundle allocations retain the existing PDF price-review gate. Review rows
+remain in totals, and any unproven scan quantity makes total scan quantity
+unknown. Shopee MY POS customer is fixed to `jh02-shopee` (PO decision
+2026-12-26); an unconfirmed market has a null customer and requires confirmation
+before entry. See README for the schema-2 contract. No new automatic POS writes,
+ledger or inventory changes are authorized.
 
 The reachable page contains only:
 
@@ -616,7 +634,7 @@ Consolidated Product Summary
 Date Type / Platform / From Date / To Date / Date range
 Dashboard
 Product Summary
-Consolidated Product Summary Barcode Table PDF
+Export as JSON File / Export Compact Barcode PDF
 ```
 
 Do not present legacy All Products, All Manual Review, Missing SKU, Excluded,
