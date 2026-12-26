@@ -155,8 +155,7 @@ def commit_shopee_full_order_review(
         raise ValueError(
             "Shopee Full Order Product Master resolution changed; validate again."
         )
-    from .pos_weekly import sync_with_evidence
-    return sync_with_evidence(repository, refreshed)
+    return repository.sync(refreshed)
 
 
 def _source_bytes(source: str | Path | bytes | bytearray | BinaryIO) -> bytes:

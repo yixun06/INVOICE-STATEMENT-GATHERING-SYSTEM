@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from base64 import b64decode
 from datetime import date
 from decimal import Decimal
 
 import pandas as pd
 import streamlit as st
-
-from src.invoice_app.services import pos_weekly
 
 from src.invoice_app.repositories.google_sheets_historical_invoice_repository import (
     HistoricalInvoiceStorageError,
@@ -32,7 +29,7 @@ from src.invoice_app.services.cross_platform_compact_barcode_pdf import (
 from src.invoice_app.services.uat2_data_settings import (
     configured_uat2_data_settings,
 )
-from src.invoice_app.services.market_context import MarketConfigurationUnavailable, SHOPEE_MY, resolve_market_context
+from src.invoice_app.services.market_context import SHOPEE_MY, resolve_market_context
 from src.invoice_app.utils.monetary import format_currency, streamlit_currency_format
 
 
@@ -97,18 +94,6 @@ def render_cross_platform_product_summary(
         st.info(f"{platform} Consolidated Product Summary is not configured yet.")
         return
 
-    tracked = platform == SHOPEE_MY.display_name and pos_weekly.configured()
-    if tracked:
-        if date_type is CrossPlatformDateType.ORDER_CREATED and not all_dates:
-            with date_range_col:
-                mode = st.radio("MY workflow", ["Weekly POS", "Reference dates"], horizontal=True)
-            if mode == "Weekly POS":
-                try:
-                    _weekly_panel()
-                except (pos_weekly.WeeklyError, HistoricalInvoiceStorageError, MarketConfigurationUnavailable) as error:
-                    st.error(str(error))
-                return
-        st.warning("Reference only. No POS entry or downloads. Use Order Created Date → Selected dates → Weekly POS.")
     try:
         source = (
             snapshot
@@ -138,97 +123,9 @@ def render_cross_platform_product_summary(
         st.error(f"Consolidated Product Summary is unavailable: {error}")
         return
 
-    _show_report(pos_export_summary(summary), downloads=not tracked)
-
-
-def _weekly_panel():
-    repository = configured_uat2_data_settings(SHOPEE_MY).create_full_order_current_repository()
-    state, summary, batch = pos_weekly.weekly(repository)
-    revision = state["revision"]
-    active = state["active"]
-    st.subheader(f"MY posting week · {batch['start']} through {batch['end']} inclusive")
-    st.caption("Order Created Date plus eligible carryover, including late discoveries. "
-               "Report dates identify the posting week. Check actual creation dates below.")
-    if state["history"]:
-        last = state["history"][-1]
-        st.info(f"Last closed week {last['start']} · {last['bill'] or 'No sales'} · RM {last['net']}")
-    if state["latest"]:
-        st.caption(f"Workbook first committed {state['latest']['captured']} · {len(state['latest']['rows'])} orders")
-    if active:
-        st.warning(f"Active report {batch['report_id']} · RM {batch['net']}. "
-                   "Downloads do not record a sale. If the outcome is uncertain, do not repost.")
-    if active and batch["review"]:
-        st.info("Finish the active batch before resolving Review orders.")
-    if batch["review"]:
-        st.warning("Review required. Held orders and baseline exceptions receive no automatic entry or reversal.")
-    with st.expander("Order audit · eligible, pending, cancelled and review"):
-        audit = {k: "Eligible" for k in batch["orders"]}
-        audit.update(batch["pending"])
-        audit.update({k: "Cancelled" for k in batch["cancelled"]})
-        audit.update({k: f"Review · {v}" for k, v in batch["review"].items()})
-        st.dataframe([{"Order": k, "Created": state["known"].get(k), "Decision": v}
-                      for k, v in audit.items()], hide_index=True)
-    if active and active["hold"]:
-        st.error(active["hold"])
-        return
-
-    def apply(action, **kwargs):
-        pos_weekly.weekly(repository, action=action, revision=revision,
-                          report_id=batch.get("report_id"), **kwargs)
-        st.rerun()
-
-    release = None
-    if active and active["orders"]:
-        hold = st.empty()
-        step = pos_weekly.entry_step(active)
-        st.info("Already successful? Skip downloads and record the receipt below.")
-        safe = st.checkbox("I checked POS. No successful bill exists for this report and any draft is reconciled.",
-                           key=f"safe-{revision}")
-        if st.button(f"{step.title()} and show downloads", disabled=not safe, key=f"{step}-{revision}"):
-            revision, release = pos_weekly.weekly(
-                repository, action=step, revision=revision, report_id=batch["report_id"], confirmed=safe)
-        if hold.button("Hold for partial, duplicate or unknown POS result", key=f"hold-{revision}"):
-            apply("hold")
-    elif not active:
-        missing = [key for key, reason in batch["pending"].items() if reason == "Missing from latest upload"]
-        older = sum(state["known"][key] < batch["start"] for key in missing)
-        st.caption(f"Missing from current upload - {len(missing) - older} this week - {older} older pending. "
-                   "Missing orders carry forward.")
-        if batch["review"]:
-            with st.expander("Review corrected order"):
-                key = st.selectbox("Review order", sorted(batch["review"]), key=f"review-{revision}")
-                target, issue = pos_weekly.review_target(state, summary, key, state["current"])
-                if issue:
-                    st.info(issue)
-                else:
-                    checked = st.checkbox(f"I verified the corrected export for {key}. Restore as {target}.",
-                                          key=f"restore-{revision}-{key}")
-                    if st.button("Resolve review", disabled=not checked, key=f"resolve-{revision}-{key}"):
-                        apply("resolve", order_id=key, confirmed=checked)
-    if summary.product_rows:
-        _show_report(summary, downloads=bool(release), frozen=release)
-    else:
-        st.info("No eligible orders.")
-    if not active:
-        if issue := pos_weekly.coverage_issue(state, summary):
-            st.warning(issue)
-            return
-        checked = st.checkbox("I verified the latest complete upload covers this week and checked earlier pending orders.",
-                              key=f"coverage-{revision}")
-        if st.button("Prepare weekly batch", disabled=not checked, key=f"prepare-{revision}"):
-            apply("prepare", confirmed=checked)
-    elif not batch["orders"]:
-        if st.button("I reviewed pending, cancelled and held orders. Close empty week.", key=f"close-{revision}"):
-            apply("close")
-    else:
-        bill = st.text_input("Successful POS Bill No", key=f"bill-{revision}")
-        net = st.text_input("Verified POS net (RM)", key=f"net-{revision}")
-        done = st.checkbox("I verified one successful POS bill for this entire batch.", key=f"done-{revision}")
-        if st.button("Record receipt and advance", disabled=not done, key=f"confirm-{revision}"):
-            apply("confirm", bill=bill, net=net, confirmed=done)
-
-
-def _show_report(summary, *, downloads, frozen=None):
+    # The weekly POS report includes To Ship and only excludes cancellations.
+    # Use the same filtered summary for dashboard, table and both export formats.
+    summary = pos_export_summary(summary)
     summary_frame = _summary_frame(summary)
     currency_code = summary.currency_code
     _render_summary_dashboard(summary_frame, currency_code=currency_code)
@@ -237,7 +134,7 @@ def _show_report(summary, *, downloads, frozen=None):
     if summary_frame.empty:
         st.info(
             "No committed product rows match the selected platform and "
-            f"{summary.date_type.calendar_label}s."
+            f"{date_type.calendar_label}s."
         )
         return
     st.dataframe(
@@ -267,23 +164,19 @@ def _show_report(summary, *, downloads, frozen=None):
         },
         height=320,
     )
-    if not downloads:
-        return
     st.download_button(
         "Export as JSON File",
-        frozen["json"].encode() if frozen else export_cross_platform_compact_barcode_json(summary),
+        export_cross_platform_compact_barcode_json(summary),
         file_name="consolidated-product-summary-compact-barcode.json",
         mime="application/json",
-        on_click="ignore" if frozen else "rerun",
         icon=":material/data_object:",
         type="primary",
     )
     st.download_button(
         "Export Compact Barcode PDF",
-        b64decode(frozen["pdf"]) if frozen else export_cross_platform_compact_barcode_pdf(summary),
+        export_cross_platform_compact_barcode_pdf(summary),
         file_name="consolidated-product-summary-compact-barcode.pdf",
         mime="application/pdf",
-        on_click="ignore" if frozen else "rerun",
         icon=":material/qr_code_2:",
     )
 

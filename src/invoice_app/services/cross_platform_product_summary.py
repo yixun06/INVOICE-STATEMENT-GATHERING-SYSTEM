@@ -62,7 +62,7 @@ PLATFORM_OPTIONS = CROSS_PLATFORM_OPTIONS
 CROSS_PLATFORM_INCLUDED_PERSISTED_PLATFORMS = frozenset(
     context.persisted_platform for context in CROSS_PLATFORM_MARKET_CONTEXTS
 )
-SHOPEE_ORDER_CREATED_EXCLUDED_STATUSES = frozenset({"CANCELLED", "UNPAID", "TO PAY"})
+SHOPEE_ORDER_CREATED_EXCLUDED_STATUSES = frozenset({"CANCELLED"})
 
 
 class CrossPlatformDateType(str, Enum):
@@ -480,7 +480,13 @@ def build_cross_platform_product_summary(
 
 
 def pos_export_summary(summary: CrossPlatformProductSummary) -> CrossPlatformProductSummary:
-    """Exclude cancellations and unpaid orders. Legacy scopes retain To Ship."""
+    """Keep every non-cancelled committed order, including To Ship.
+
+    Weekly POS posting uses the selected order date range once, so waiting for
+    shipment would omit orders from a closed week. Reaggregate only if a
+    cancellation is present in an explicitly supplied reporting summary.
+    The Full Order ingestion validation and shipment locks remain independent.
+    """
     eligible = tuple(
         item for item in summary.source_items
         if not _is_excluded_order_created_status(item.full_order_status or "")
@@ -865,8 +871,6 @@ def _normalize_order_created_exclusion_status(order_status: str) -> str:
     normalized = " ".join(_text(order_status).split())
     exclusion_statuses = {
         "cancel": "CANCELLED",
-        "unpaid": "UNPAID",
-        "to pay": "TO PAY",
         "cancelled": "CANCELLED",
         "canceled": "CANCELLED",
     }
