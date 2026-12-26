@@ -450,8 +450,8 @@ def test_consolidated_summary_sg_loader_uses_only_the_sg_market_context(monkeypa
     assert calls == ["order_created", "payout"]
 
 
-@pytest.mark.parametrize("end_status", ["To Ship", "To Pay", "Cancelled", "Canceled"])
-def test_pos_export_excludes_only_cancelled_and_uses_identical_table_json_pdf_rows(summary_app, monkeypatch, end_status):
+@pytest.mark.parametrize("end_status", ["To Ship", "To Pay", "Unpaid", "Cancelled", "Canceled"])
+def test_pos_export_excludes_cancelled_and_unpaid_and_uses_identical_table_json_pdf_rows(summary_app, monkeypatch, end_status):
     from src.invoice_app.ui import cross_platform_product_summary as ui
 
     app = summary_app
@@ -471,14 +471,14 @@ def test_pos_export_excludes_only_cancelled_and_uses_identical_table_json_pdf_ro
                         capture("pdf", ui.export_cross_platform_compact_barcode_pdf))
     app.date_input[0].set_value((date(2026, 12, 31), date(2027, 1, 2))).run()
     assert app.exception == []
-    cancelled = end_status in {"Cancelled", "Canceled"}
-    skus = ["SYNTH-START"] if cancelled else ["SYNTH-END", "SYNTH-START"]
+    excluded = end_status in {"Cancelled", "Canceled", "To Pay", "Unpaid"}
+    skus = ["SYNTH-START"] if excluded else ["SYNTH-END", "SYNTH-START"]
     assert not app.warning
     assert app.dataframe[0].value["SKU Code"].tolist() == skus
-    assert {m.label: m.value for m in app.metric}["Total Amount"] == ("RM 9.00" if cancelled else "RM 18.00")
+    assert {m.label: m.value for m in app.metric}["Total Amount"] == ("RM 9.00" if excluded else "RM 18.00")
     payload = json.loads(calls["json"])
     assert [row["seller_sku"] for row in payload["rows"]] == skus
     assert all(row["amount"] == "9.00" for row in payload["rows"])
     pdf_text = " ".join(page.extract_text() for page in PdfReader(BytesIO(calls["pdf"])).pages)
     assert "SYNTH-START" in pdf_text
-    assert ("SYNTH-END" in pdf_text) == (not cancelled)
+    assert ("SYNTH-END" in pdf_text) == (not excluded)
