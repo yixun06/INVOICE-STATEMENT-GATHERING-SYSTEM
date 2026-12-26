@@ -123,14 +123,9 @@ def render_cross_platform_product_summary(
         st.error(f"Consolidated Product Summary is unavailable: {error}")
         return
 
-    pos_summary = pos_export_summary(summary)
-    eligible_orders = {item.order_id for item in pos_summary.source_items}
-    held = {item.order_id: item.full_order_status for item in summary.source_items
-            if item.full_order_status is not None and item.order_id not in eligible_orders}
-    if held:
-        preview = ", ".join(f"{order_id} ({status})" for order_id, status in sorted(held.items())[:5])
-        st.warning(f"POS export excludes {len(held)} order(s) without confirmed shipment. Manual review: {preview}")
-    summary = pos_summary
+    # The weekly POS report includes To Ship and only excludes cancellations.
+    # Use the same filtered summary for dashboard, table and both export formats.
+    summary = pos_export_summary(summary)
     summary_frame = _summary_frame(summary)
     currency_code = summary.currency_code
     _render_summary_dashboard(summary_frame, currency_code=currency_code)

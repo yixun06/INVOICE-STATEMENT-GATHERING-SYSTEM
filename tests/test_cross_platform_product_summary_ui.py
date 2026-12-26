@@ -450,12 +450,13 @@ def test_consolidated_summary_sg_loader_uses_only_the_sg_market_context(monkeypa
     assert calls == ["order_created", "payout"]
 
 
-def test_pos_gate_warns_and_uses_identical_table_json_pdf_rows(summary_app, monkeypatch):
+@pytest.mark.parametrize("end_status", ["To Ship", "To Pay", "Cancelled", "Canceled"])
+def test_pos_export_excludes_only_cancelled_and_uses_identical_table_json_pdf_rows(summary_app, monkeypatch, end_status):
     from src.invoice_app.ui import cross_platform_product_summary as ui
 
     app = summary_app
     app.session_state["fixture_statuses"] = {
-        "SYNTH-START": "Shipped", "SYNTH-END": "To Pay",
+        "SYNTH-START": "To Ship", "SYNTH-END": end_status,
     }
     calls = {}
     def capture(key, exporter):
@@ -470,11 +471,14 @@ def test_pos_gate_warns_and_uses_identical_table_json_pdf_rows(summary_app, monk
                         capture("pdf", ui.export_cross_platform_compact_barcode_pdf))
     app.date_input[0].set_value((date(2026, 12, 31), date(2027, 1, 2))).run()
     assert app.exception == []
-    assert "PRIVATE-ORDER-SYNTH-END (To Pay)" in app.warning[0].value
-    assert app.dataframe[0].value["SKU Code"].tolist() == ["SYNTH-START"]
-    assert {m.label: m.value for m in app.metric}["Total Amount"] == "RM 9.00"
+    cancelled = end_status in {"Cancelled", "Canceled"}
+    skus = ["SYNTH-START"] if cancelled else ["SYNTH-END", "SYNTH-START"]
+    assert not app.warning
+    assert app.dataframe[0].value["SKU Code"].tolist() == skus
+    assert {m.label: m.value for m in app.metric}["Total Amount"] == ("RM 9.00" if cancelled else "RM 18.00")
     payload = json.loads(calls["json"])
-    assert [row["seller_sku"] for row in payload["rows"]] == ["SYNTH-START"]
-    assert payload["rows"][0]["amount"] == "9.00"
+    assert [row["seller_sku"] for row in payload["rows"]] == skus
+    assert all(row["amount"] == "9.00" for row in payload["rows"])
     pdf_text = " ".join(page.extract_text() for page in PdfReader(BytesIO(calls["pdf"])).pages)
-    assert "SYNTH-START" in pdf_text and "SYNTH-END" not in pdf_text
+    assert "SYNTH-START" in pdf_text
+    assert ("SYNTH-END" in pdf_text) == (not cancelled)

@@ -40,7 +40,6 @@ from src.invoice_app.repositories.shopee_full_order_current_repository import (
     _serialize_item,
     _serialize_order,
     deserialize_full_order_current_snapshot,
-    shipment_stage,
 )
 from src.invoice_app.services.product_summary_identity import (
     product_summary_group_key,
@@ -63,9 +62,7 @@ PLATFORM_OPTIONS = CROSS_PLATFORM_OPTIONS
 CROSS_PLATFORM_INCLUDED_PERSISTED_PLATFORMS = frozenset(
     context.persisted_platform for context in CROSS_PLATFORM_MARKET_CONTEXTS
 )
-SHOPEE_ORDER_CREATED_EXCLUDED_STATUSES = frozenset(
-    {"TO_SHIP", "CANCELLED"}
-)
+SHOPEE_ORDER_CREATED_EXCLUDED_STATUSES = frozenset({"CANCELLED"})
 
 
 class CrossPlatformDateType(str, Enum):
@@ -483,16 +480,16 @@ def build_cross_platform_product_summary(
 
 
 def pos_export_summary(summary: CrossPlatformProductSummary) -> CrossPlatformProductSummary:
-    """Only proven shipment statuses may drive POS sales / stock deductions.
+    """Keep every non-cancelled committed order, including To Ship.
 
-    Keep the historic reporting read model unchanged. Reaggregate only when a
-    selected Full Order is excluded, preserving exact money and quantities.
-    Legacy canonical rows are not Full Order facts; live POS readers always
-    supply a Full Order status.
+    Weekly POS posting uses the selected order date range once, so waiting for
+    shipment would omit orders from a closed week. Reaggregate only if a
+    cancellation is present in an explicitly supplied reporting summary.
+    The Full Order ingestion validation and shipment locks remain independent.
     """
     eligible = tuple(
         item for item in summary.source_items
-        if item.full_order_status is None or shipment_stage(item.full_order_status)
+        if not _is_excluded_order_created_status(item.full_order_status or "")
     )
     if eligible == summary.source_items:
         return summary
@@ -873,10 +870,12 @@ def _normalize_order_created_exclusion_status(order_status: str) -> str:
 
     normalized = " ".join(_text(order_status).split())
     exclusion_statuses = {
-        "to ship": "TO_SHIP",
+        "cancel": "CANCELLED",
         "cancelled": "CANCELLED",
+        "canceled": "CANCELLED",
     }
     return exclusion_statuses.get(normalized.casefold(), normalized)
+
 def _direct_full_order_amounts(
     items: Sequence[CommittedReportingItem],
 ) -> tuple[CommittedReportingItem, ...]:

@@ -309,12 +309,13 @@ def test_postgres_status_only_keeps_pos_exports_and_market_data_and_runs_fact_ho
 
 @pytest.mark.parametrize("market", [SHOPEE_MY, SHOPEE_SG])
 @pytest.mark.parametrize("date_type", [CrossPlatformDateType.ORDER_CREATED, CrossPlatformDateType.PAYOUT])
-def test_pos_export_holds_unconfirmed_historical_orders_without_rewriting_data(market, date_type):
+def test_pos_export_includes_to_ship_and_excludes_only_cancellations_without_rewriting_data(market, date_type):
     from src.invoice_app.repositories.shopee_full_order_current_repository import FullOrderCurrentSnapshot
     from src.invoice_app.services.cross_platform_product_summary import pos_export_summary
     seed = _batch(status="Shipped", items=1, subtotal="5.00", resolve_sku="9555208010555-2")
     statuses = ("Shipped", "To Receive", "Order Received; refund window until 2026-10-29",
-                "Completed", "To Ship", "Cancelled", "Canceled", "Unknown Later Status", "To Pay")
+                "Completed", "To Ship", "Cancelled", "Canceled", "Unknown Later Status", "To Pay",
+                " Cancel ")
     day = date(2026, 10, 8)
     orders = tuple(replace(seed.orders[0], market=market.key.value, order_id=f"TEST-{i}", order_status=status)
                    for i, status in enumerate(statuses))
@@ -336,17 +337,17 @@ def test_pos_export_holds_unconfirmed_historical_orders_without_rewriting_data(m
     selected = seed.orders[0].order_created_date if date_type is CrossPlatformDateType.ORDER_CREATED else day
     summary = build_cross_platform_product_summary(source, platform=market.display_name, date_type=date_type,
                                                   from_date=selected, to_date=selected)
-    assert len(summary.source_items) == 7  # historic analytics unchanged
+    assert len(summary.source_items) == 7  # all non-cancelled committed orders
     pos = pos_export_summary(summary)
-    assert {item.order_id for item in pos.source_items} == {"TEST-0", "TEST-1", "TEST-2", "TEST-3"}
-    assert pos.total_quantity == 4 and sum(row.amount for row in pos.product_rows) == Decimal("20.00")
+    assert {item.order_id for item in pos.source_items} == {"TEST-0", "TEST-1", "TEST-2", "TEST-3", "TEST-4", "TEST-7", "TEST-8"}
+    assert pos.total_quantity == 7 and sum(row.amount for row in pos.product_rows) == Decimal("35.00")
     raw = export_cross_platform_compact_barcode_json(summary)
     assert raw == export_cross_platform_compact_barcode_json(pos)
     payload = json.loads(raw)
-    assert payload["rows"][0]["report_quantity"] == 4
-    assert payload["rows"][0]["amount"] == "20.00"
-    assert payload["rows"][0]["pos_components"][0]["scan_quantity"] == 8
+    assert payload["rows"][0]["report_quantity"] == 7
+    assert payload["rows"][0]["amount"] == "35.00"
+    assert payload["rows"][0]["pos_components"][0]["scan_quantity"] == 14
     pdf = PdfReader(BytesIO(export_cross_platform_compact_barcode_pdf(summary)))
     pdf_text = " ".join(page.extract_text() for page in pdf.pages)
-    assert "20.00" in pdf_text
+    assert "35.00" in pdf_text
     assert snapshot.orders == orders and snapshot.items == items

@@ -904,6 +904,8 @@ def test_order_created_current_source_uses_the_same_status_rule_for_my_and_sg():
         "FUTURE": "Some Future Shopee Status",
     }
     expected_order_ids = {
+        "TO-SHIP-TITLE",
+        "TO-SHIP-SOURCE",
         "SHIPPING",
         "SHIPPED",
         "DELIVERED",
@@ -911,7 +913,6 @@ def test_order_created_current_source_uses_the_same_status_rule_for_my_and_sg():
         "COMPLETED",
         "RECEIVED-SEMICOLON",
         "RECEIVED-LIVE",
-        "SINGLE-L-CANCEL",
         "FUTURE",
     }
     for market, platform in (("shopee_my", "Shopee MY"), ("shopee_sg", "Shopee SG")):
@@ -932,16 +933,9 @@ def test_order_created_current_source_uses_the_same_status_rule_for_my_and_sg():
         assert {item.order_id for item in summary.source_items} == expected_order_ids
         assert [(row.quantity, row.unit_price, row.original_sales, row.amount, row.discount_amount)
                 for row in summary.product_rows] == [
-            (1, Decimal("10.00"), Decimal("10.00"), Decimal("8.00"), Decimal("2.00")),
-            (1, Decimal("10.00"), Decimal("10.00"), Decimal("8.00"), Decimal("2.00")),
-            (1, Decimal("10.00"), Decimal("10.00"), Decimal("8.00"), Decimal("2.00")),
-            (1, Decimal("10.00"), Decimal("10.00"), Decimal("8.00"), Decimal("2.00")),
-            (1, Decimal("10.00"), Decimal("10.00"), Decimal("8.00"), Decimal("2.00")),
-            (1, Decimal("10.00"), Decimal("10.00"), Decimal("8.00"), Decimal("2.00")),
-            (1, Decimal("10.00"), Decimal("10.00"), Decimal("8.00"), Decimal("2.00")),
-            (1, Decimal("10.00"), Decimal("10.00"), Decimal("8.00"), Decimal("2.00")),
-            (1, Decimal("10.00"), Decimal("10.00"), Decimal("8.00"), Decimal("2.00")),
-        ]
+            (1, Decimal("10.00"), Decimal("10.00"), Decimal("8.00"), Decimal("2.00"))
+        ] * len(expected_order_ids)
+
 
 
 def test_order_received_annotation_remains_selectable_and_visible_by_created_date():
@@ -1004,8 +998,8 @@ def test_dispatched_current_statuses_keep_each_order_created_date_selectable():
     )
 
     for snapshot, selected_date, expected_order_ids in (
-        (october_21, date(2026, 10, 21), ["26102166D148YS", "2610216AUW12KS"]),
-        (october_22, date(2026, 10, 22), ["2610228PUG84DX"]),
+        (october_21, date(2026, 10, 21), ["26102166D148YS", "2610216AUW12KS", "OCT21-TO-SHIP"]),
+        (october_22, date(2026, 10, 22), ["2610228PUG84DX", "OCT22-TO-SHIP"]),
     ):
         assert snapshot.available_dates("Shopee MY", CrossPlatformDateType.ORDER_CREATED) == (
             selected_date,
@@ -1038,12 +1032,17 @@ def test_order_created_current_status_transition_keeps_original_created_date_for
             )
         )
 
-        assert pending_snapshot.available_dates(platform, CrossPlatformDateType.ORDER_CREATED) == ()
-        assert build_cross_platform_product_summary(
+        assert pending_snapshot.available_dates(platform, CrossPlatformDateType.ORDER_CREATED) == (
+            date(2026, 10, 22),
+        )
+        pending_summary = build_cross_platform_product_summary(
             pending_snapshot,
             platform=platform,
             date_type=CrossPlatformDateType.ORDER_CREATED,
-        ).source_items == ()
+            from_date=date(2026, 10, 22),
+            to_date=date(2026, 10, 22),
+        )
+        assert [item.order_id for item in pending_summary.source_items] == ["SAME-ORDER"]
 
         shipped_summary = build_cross_platform_product_summary(
             shipped_snapshot,
@@ -1054,6 +1053,8 @@ def test_order_created_current_status_transition_keeps_original_created_date_for
         )
         assert [item.order_id for item in shipped_summary.source_items] == ["SAME-ORDER"]
         assert shipped_summary.source_items[0].order_created_date == date(2026, 10, 22)
+        # A status-only update must not change the already exported weekly sales.
+        assert pending_summary.product_rows == shipped_summary.product_rows
 
 
 def test_cross_product_summary_excludes_cancelled_parent_by_status_or_layout():

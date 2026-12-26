@@ -43,6 +43,21 @@ data remains read-only comparison/audit evidence.
 
 ## Current System State
 
+### Consolidated Product Summary weekly POS eligibility — PO decision (2026-12-26)
+
+- Supersedes the previous report-side To Ship exclusion and shipped-only POS
+  export gate. For Shopee MY and SG, select committed orders within the chosen
+  date basis and exclude only Cancel/Cancelled/Canceled. To Ship is included
+  so orders awaiting shipment are not lost when a weekly posting window closes.
+- Date options, dashboard, table, compact barcode PDF and JSON follow the same
+  filtered Full Order facts. Payout Date still uses exact committed Statement
+  evidence. No ingestion validation, SKU mapping, shipment lock, historical
+  record, or automatic stock adjustment has changed.
+- A later cancellation or pre-shipment product edit after POS posting requires
+  operational reconciliation; this patch does not automatically reverse or
+  repost POS sales. Development branch only; do not deploy without PO approval.
+
+
 ### Full Order Current shipment lock — locally verified (2026-12-25)
 
 - Product Owner confirmed at 16:13 MYT that Consolidated Product Summary

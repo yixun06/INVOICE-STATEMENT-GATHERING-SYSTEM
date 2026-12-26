@@ -310,7 +310,7 @@ def _order_status_key(value: str) -> str:
 
 
 def shipment_stage(value: str) -> int:
-    """One shared positive shipment predicate for sync and POS export."""
+    """Positive shipment predicate for Full Order sync and shipment locking."""
     return _SHIPPED_STAGE.get(_order_status_key(value), 0)
 
 
