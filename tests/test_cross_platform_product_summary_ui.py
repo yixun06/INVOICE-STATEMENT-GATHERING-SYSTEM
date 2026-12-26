@@ -306,17 +306,38 @@ def test_cross_platform_reversed_picker_range_is_safe(summary_app):
     app.date_input[0].set_value((date(2027, 1, 2), date(2026, 12, 31))).run()
 
     assert app.exception == []
-    # Some Streamlit versions normalize the range before returning it to the app.
-    # If the reversed value reaches our guard it must reject it; otherwise the
-    # normalized calendar range must yield exactly the two in-range products.
+    # Native calendar versions can clear or normalize an invalid range before
+    # our filter sees it. None may expose a report with reversed bounds.
     if app.error:
         assert [error.value for error in app.error] == ["From Date must be on or before To Date."]
         _assert_no_report(app)
+    elif app.date_input[0].value == ():
+        _assert_no_report(app)
+        assert any("Select a start and end date." in item.value for item in app.caption) or any(
+            "Select a new range." in item.value for item in app.warning
+        )
     else:
         assert app.date_input[0].value == (date(2026, 12, 31), date(2027, 1, 2))
         assert app.dataframe[0].value["SKU Code"].tolist() == ["SYNTH-END", "SYNTH-START"]
         assert app.metric[-1].value == "RM 18.00"
         assert len(app.get("download_button")) == 2
+
+
+def test_cross_platform_filter_guard_rejects_reversed_range(monkeypatch):
+    from types import SimpleNamespace
+    from src.invoice_app.services.cross_platform_product_summary import CrossPlatformDateType
+    from src.invoice_app.ui import cross_platform_product_summary as ui
+
+    start, end = date(2026, 12, 31), date(2027, 1, 2)
+    source = SimpleNamespace(available_dates=lambda *_: (start, end))
+    errors = []
+    monkeypatch.setattr(ui.st, "session_state", {})
+    monkeypatch.setattr(ui.st, "date_input", lambda *args, **kwargs: (end, start))
+    monkeypatch.setattr(ui.st, "error", errors.append)
+    assert ui._render_date_filters(
+        source, platform="Shopee MY", date_type=CrossPlatformDateType.ORDER_CREATED, all_dates=False
+    ) is None
+    assert errors == ["From Date must be on or before To Date."]
 
 
 def test_cross_platform_platform_and_basis_switches_clear_selected_ranges(summary_app):
