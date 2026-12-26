@@ -301,12 +301,43 @@ def test_cross_platform_rejects_non_committed_endpoints(summary_app, selected):
     _assert_no_report(app)
 
 
-def test_cross_platform_rejects_a_reversed_range(summary_app):
+def test_cross_platform_reversed_picker_range_is_safe(summary_app):
     app = summary_app
     app.date_input[0].set_value((date(2027, 1, 2), date(2026, 12, 31))).run()
 
-    assert [error.value for error in app.error] == ["From Date must be on or before To Date."]
-    _assert_no_report(app)
+    assert app.exception == []
+    # Native calendar versions can clear or normalize an invalid range before
+    # our filter sees it. None may expose a report with reversed bounds.
+    if app.error:
+        assert [error.value for error in app.error] == ["From Date must be on or before To Date."]
+        _assert_no_report(app)
+    elif app.date_input[0].value == ():
+        _assert_no_report(app)
+        assert any("Select a start and end date." in item.value for item in app.caption) or any(
+            "Select a new range." in item.value for item in app.warning
+        )
+    else:
+        assert app.date_input[0].value == (date(2026, 12, 31), date(2027, 1, 2))
+        assert app.dataframe[0].value["SKU Code"].tolist() == ["SYNTH-END", "SYNTH-START"]
+        assert app.metric[-1].value == "RM 18.00"
+        assert len(app.get("download_button")) == 2
+
+
+def test_cross_platform_filter_guard_rejects_reversed_range(monkeypatch):
+    from types import SimpleNamespace
+    from src.invoice_app.services.cross_platform_product_summary import CrossPlatformDateType
+    from src.invoice_app.ui import cross_platform_product_summary as ui
+
+    start, end = date(2026, 12, 31), date(2027, 1, 2)
+    source = SimpleNamespace(available_dates=lambda *_: (start, end))
+    errors = []
+    monkeypatch.setattr(ui.st, "session_state", {})
+    monkeypatch.setattr(ui.st, "date_input", lambda *args, **kwargs: (end, start))
+    monkeypatch.setattr(ui.st, "error", errors.append)
+    assert ui._render_date_filters(
+        source, platform="Shopee MY", date_type=CrossPlatformDateType.ORDER_CREATED, all_dates=False
+    ) is None
+    assert errors == ["From Date must be on or before To Date."]
 
 
 def test_cross_platform_platform_and_basis_switches_clear_selected_ranges(summary_app):
@@ -450,8 +481,8 @@ def test_consolidated_summary_sg_loader_uses_only_the_sg_market_context(monkeypa
     assert calls == ["order_created", "payout"]
 
 
-@pytest.mark.parametrize("end_status", ["To Ship", "To Pay", "Cancelled", "Canceled"])
-def test_pos_export_excludes_only_cancelled_and_uses_identical_table_json_pdf_rows(summary_app, monkeypatch, end_status):
+@pytest.mark.parametrize("end_status", ["To Ship", "To Pay", "Unpaid", "Cancelled", "Canceled"])
+def test_pos_export_excludes_cancelled_and_unpaid_and_uses_identical_table_json_pdf_rows(summary_app, monkeypatch, end_status):
     from src.invoice_app.ui import cross_platform_product_summary as ui
 
     app = summary_app
@@ -471,14 +502,14 @@ def test_pos_export_excludes_only_cancelled_and_uses_identical_table_json_pdf_ro
                         capture("pdf", ui.export_cross_platform_compact_barcode_pdf))
     app.date_input[0].set_value((date(2026, 12, 31), date(2027, 1, 2))).run()
     assert app.exception == []
-    cancelled = end_status in {"Cancelled", "Canceled"}
-    skus = ["SYNTH-START"] if cancelled else ["SYNTH-END", "SYNTH-START"]
+    excluded = end_status in {"Cancelled", "Canceled", "To Pay", "Unpaid"}
+    skus = ["SYNTH-START"] if excluded else ["SYNTH-END", "SYNTH-START"]
     assert not app.warning
     assert app.dataframe[0].value["SKU Code"].tolist() == skus
-    assert {m.label: m.value for m in app.metric}["Total Amount"] == ("RM 9.00" if cancelled else "RM 18.00")
+    assert {m.label: m.value for m in app.metric}["Total Amount"] == ("RM 9.00" if excluded else "RM 18.00")
     payload = json.loads(calls["json"])
     assert [row["seller_sku"] for row in payload["rows"]] == skus
     assert all(row["amount"] == "9.00" for row in payload["rows"])
     pdf_text = " ".join(page.extract_text() for page in PdfReader(BytesIO(calls["pdf"])).pages)
     assert "SYNTH-START" in pdf_text
-    assert ("SYNTH-END" in pdf_text) == (not cancelled)
+    assert ("SYNTH-END" in pdf_text) == (not excluded)

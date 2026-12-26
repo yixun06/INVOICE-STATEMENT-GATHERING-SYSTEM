@@ -1,0 +1,55 @@
+name: InvoiceGather CI
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: invoicegather-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  offline-regression:
+    name: Linux offline regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out PR merge candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install test dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip check
+      - name: Check source
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff --check "$BASE_SHA" HEAD
+          python -m compileall -q src app.py
+      - name: POS, Full Order, reporting and reconciliation regression
+        run: |
+          python -m pytest -q --tb=short \
+            tests/test_pos_weekly.py \
+            tests/test_full_order_shipment_lock.py \
+            tests/test_shopee_full_order_sync.py \
+            tests/test_postgres_full_order_runtime.py \
+            tests/test_cross_platform_product_summary.py \
+            tests/test_cross_platform_product_summary_ui.py \
+            tests/test_cross_platform_product_summary_barcode_table_export.py \
+            tests/test_cross_platform_compact_barcode_pdf.py \
+            tests/test_cross_platform_product_pricing.py \
+            tests/test_statement_reconciliation.py \
+            tests/test_shopee_statement_reconciliation_v2.py \
+            tests/test_monetary_formatting.py
