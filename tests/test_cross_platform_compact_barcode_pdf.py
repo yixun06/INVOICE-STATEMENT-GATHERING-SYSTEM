@@ -475,7 +475,7 @@ def test_json_uses_shared_compact_report_and_exact_pos_quantities_and_money():
     compact = build_cross_platform_compact_barcode_report(summary)
     raw = export_cross_platform_compact_barcode_json(summary)
     payload = json.loads(raw)
-    assert payload["schema_version"] == 1
+    assert payload["schema_version"] == 2
     assert payload["platform"] == compact.platform
     assert payload["currency_code"] == compact.currency_code
     assert payload["reporting_period"] == compact.reporting_period
@@ -555,3 +555,92 @@ def test_json_pos_sale_quantities_and_money_reconcile_without_double_counting():
     assert conflict["barcode_status"] == "UNAVAILABLE" and conflict["resolve_sku_warning"]
     assert not conflict["pos_components"]
     assert sum(D(row["amount"]) for row in exported) == D("120.66")
+
+
+def test_agent_plan_exact_repricing_bundle_components_review_and_checkpoint_identity():
+    D = Decimal
+    summary = _summary(
+        _row(1, quantity=3, unit_price=D("10.00"), discount_amount=D("4.25"), amount=D("25.75"), nav="000123"),
+        _row(2, quantity=2, unit_price=D("10.00"), discount_amount=D("-5.00"), amount=D("25.00")),
+        _row(3, quantity=3, unit_price=D("10.00"), discount_amount=D("-1.00"), amount=D("31.00")),
+        _row(4, quantity=2, unit_price=D("6.00"), discount_amount=D("3.00"), amount=D("9.00"),
+             resolve_sku="9555208010555-2;NAV:000987"),
+        _row(5, quantity=1, unit_price=D("10.00"), discount_amount=D("-0.01"), amount=D("10.01"),
+             resolve_sku="9555208010555;9555208010678;9555208010562"),
+        _row(6, quantity=2, unit_price=D("8.00"), discount_amount=D("0.10"), amount=D("15.90"),
+             resolve_sku="NAV:000123"),
+        _row(7, quantity=1, unit_price=D("4.00"), discount_amount=D("0.00"), amount=D("4.00"),
+             sku_code="INVALID", resolve_sku_warning="Conflicting mapping"),
+    )
+    raw = export_cross_platform_compact_barcode_json(summary)
+    payload = json.loads(raw)
+    assert raw == export_cross_platform_compact_barcode_json(summary)
+    assert len(payload["report_id"]) == 64
+    assert not payload["agent_policy"]["final_posting_authorized"]
+    assert payload["execution_summary"]["amount"] == "120.66"
+    assert payload["execution_summary"]["report_quantity"] == 14
+    assert payload["execution_summary"]["known_scan_quantity"] == 19
+    assert payload["execution_summary"]["total_scan_quantity"] is None
+    assert payload["execution_summary"]["unknown_scan_quantity_rows"] == 1
+    assert payload["execution_summary"]["review_rows"] == 4
+    assert payload["execution_summary"]["non_review_rows"] == 3
+    rows = payload["rows"]
+    plans = [row["execution"] for row in rows]
+    assert [p["row_id"] for p in plans] == [f"r{i:04d}" for i in range(1, 8)]
+    standard, override, rounding, bundle, signed_bundle, manual, conflict = plans
+    assert [p["mode"] for p in plans] == ["standard", "override", "review", "review", "review", "standard", "review"]
+    assert standard["entries"][0]["lookup"] == {"barcode": "9555208107347", "nav_code": "000123"}
+    assert standard["entries"][0]["proposed_pricing"] == {
+        "mode": "standard", "unit_price": "10.00", "line_discount_total": "4.25",
+    }
+    assert "SHARED_BARCODE" in standard["flags"]
+    assert override["entries"][0]["proposed_pricing"] == {
+        "mode": "override", "unit_price": "12.50", "line_discount_total": "0.00",
+    }
+    assert rounding["entries"][0]["proposed_pricing"] is None
+    assert "ROUNDING_REVIEW" in rounding["review_reasons"]
+    assert [e["quantity"] for e in bundle["entries"]] == [4, 2]
+    assert [e["lookup"] for e in bundle["entries"]] == [{"barcode": "9555208010555"}, {"nav_code": "000987"}]
+    assert [e["expected_amount"] for e in bundle["entries"]] == ["6.00", "3.00"]
+    assert "BUNDLE_PRICE_REVIEW" in bundle["review_reasons"]
+    assert [e["expected_amount"] for e in signed_bundle["entries"]] == ["3.35", "3.33", "3.33"]
+    assert manual["entries"][0]["lookup"] == {"nav_code": "000123"}
+    assert "MANUAL_LOOKUP" in manual["flags"]
+    assert conflict["entries"] == [] and conflict["scan_quantity"] is None
+    assert "RESOLVE_SKU_CONFLICT" in conflict["review_reasons"]
+    for row, plan in zip(rows, plans, strict=True):
+        if not plan["entries"]:
+            assert plan["mode"] == "review"
+            continue
+        assert sum((D(e["expected_amount"]) for e in plan["entries"]), D("0")) == D(row["amount"])
+        assert sum(e["quantity"] for e in plan["entries"]) == plan["scan_quantity"]
+        for e in plan["entries"]:
+            candidate = e["proposed_pricing"]
+            if candidate:
+                assert D(candidate["unit_price"]) * e["quantity"] - D(candidate["line_discount_total"]) == D(e["expected_amount"])
+    changed = _summary(*summary.product_rows[:-1])
+    assert json.loads(export_cross_platform_compact_barcode_json(changed))["report_id"] != payload["report_id"]
+
+
+def test_agent_plan_holds_noncent_and_inconsistent_money_without_losing_source():
+    D = Decimal
+    rows = (
+        _row(1, quantity=2, unit_price=D("20.900000000000000001"), amount=D("41.80")),
+        _row(2, quantity=1, unit_price=D("10.00"), discount_amount=D("1.00"), amount=D("8.00")),
+        _row(3, sku_code="PRODUCT_CODE", nav="000123", quantity=1, unit_price=D("4.00"), amount=D("4.00")),
+        _row(4, sku_code="PRODUCT_CODE", nav="", quantity=1, unit_price=D("4.00"), amount=D("4.00")),
+        _row(5, resolve_sku="NAV:000123;0123456789012-0"),
+    )
+    payload = json.loads(export_cross_platform_compact_barcode_json(_summary(*rows, currency_code="S$")))
+    exported = payload["rows"]
+    assert payload["currency_code"] == "SGD"
+    assert [r["execution"]["mode"] for r in exported] == ["review", "review", "standard", "review", "review"]
+    for row in exported[:2]:
+        assert "SOURCE_MONEY_NOT_EXACT" in row["execution"]["review_reasons"]
+        assert row["execution"]["entries"][0]["proposed_pricing"] is None
+    assert exported[0]["unit_price"] == "20.900000000000000001"
+    assert exported[2]["execution"]["entries"][0]["lookup"]["nav_code"] == "000123"
+    assert "IDENTIFIER_REVIEW" in exported[3]["execution"]["review_reasons"]
+    assert exported[4]["execution"]["entries"] == []
+    assert exported[4]["execution"]["scan_quantity"] is None
+    assert payload["execution_summary"]["total_scan_quantity"] is None

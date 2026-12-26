@@ -615,6 +615,16 @@ merely because it appears in a Platform filter option.
   and first-shipment locks independent; no automatic POS reversal or historical
   re-export is authorized.
 
+**Agent-ready JSON (PO decision 2026-12-26):** retain the shared Compact PDF
+source facts; add deterministic report/row IDs, explicit POS identifiers,
+physical quantities, exact Decimal-string proposed prices/discounts and net
+targets, review flags, and report controls. The Agent must never infer codes,
+round away discrepancies, merge shared barcodes, or post based on the file.
+Bundle allocations retain the existing PDF price-review gate. Review rows
+remain in totals, and any unproven scan quantity makes total scan quantity
+unknown. See README for the schema-2 contract. No new automatic POS writes,
+ledger or inventory changes are authorized.
+
 The reachable page contains only:
 
 ```text

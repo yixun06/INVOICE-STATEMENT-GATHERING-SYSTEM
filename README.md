@@ -62,6 +62,40 @@ reconciled, 138 `EXACT`, 158 `EXPLAINED`, 0 `NONE`, and RM0.00 unexplained
 residual. Statement quantity is not present in the authoritative source, so
 no quantity-match claim is made.
 
+## Consolidated Product Summary: Agent-ready JSON (schema 2)
+
+The JSON and Compact Barcode PDF share the same filtered report and row order.
+For weekly POS entry, Shopee MY/SG include committed To Ship orders and exclude
+only cancellations. The JSON remains read-only; it does not post sales.
+
+- Source report fields, including Decimal-string money, quantities, barcodes,
+  mappings, flags and component allocations, remain intact.
+- `report_id` identifies the exact report snapshot (SHA-256 of its shared
+  report facts and filter scope). Checkpoint using `report_id + row_id`;
+  reconcile existing POS records before retrying or changing date ranges.
+- `execution_summary` contains exact fiscal totals, report quantity, known
+  physical quantity and review counts. Total physical quantity is null
+  when any row's scan quantity is unproven.
+- Each row's `execution` supplies a mode, review reasons, flags, scan quantity
+  and entries. Entries give explicit Barcode/NAV lookup options, actual
+  physical quantity, expected amount and exact mathematical proposed pricing.
+  Source manual codes remain evidence, not guessed lookup identifiers.
+- Normal entry: quantity × unit price − total line discount = expected amount.
+  Negative source discount: exact override price × quantity, with zero further
+  discount. A non-cent or non-reconciling candidate is not executable.
+- Bundles retain the shared PDF's component allocations and price-review gate.
+  Never use a bundle parent's NAV for its physical components. Each component
+  is entered once, after review, and the component net amounts must sum to the
+  source row total. Do not merge rows simply because barcodes match.
+- Review rows remain in the report and grand totals. Resolve before entry;
+  verify actual POS product, quantities and net amounts to the cent and record
+  observed checkpoints externally. Explicit authorization is required before
+  posting; the file cannot grant it.
+
+The file uses a compact header and one JSON object per product line, suitable
+for agent reading in chunks. It is still valid JSON with all schema-1 report
+fields preserved; schema version 2 adds execution metadata.
+
 ## Quick start
 
 1. Create a virtual environment.
