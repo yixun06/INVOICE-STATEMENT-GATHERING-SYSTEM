@@ -68,6 +68,9 @@ The JSON and Compact Barcode PDF share the same filtered report and row order.
 For weekly POS entry, Shopee MY/SG include committed To Ship orders and exclude
 only cancellations. The JSON remains read-only; it does not post sales.
 
+- `pos_customer` is fixed to `jh02-shopee` for Shopee MY. For an unconfirmed
+  market it is null: stop before any POS entry until the correct customer
+  is confirmed. Verify the selected customer code before entering sales.
 - Source report fields, including Decimal-string money, quantities, barcodes,
   mappings, flags and component allocations, remain intact.
 - `report_id` identifies the exact report snapshot (SHA-256 of its shared

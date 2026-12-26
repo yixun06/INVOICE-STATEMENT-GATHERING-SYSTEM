@@ -21,12 +21,14 @@ from src.invoice_app.services.cross_platform_compact_barcode_pdf import (
 from src.invoice_app.services.cross_platform_product_summary import (
     CrossPlatformProductSummary,
 )
+from src.invoice_app.services.market_context import SHOPEE_MY
 from src.invoice_app.services.resolve_sku import (
     ResolveSkuIdentifierType, ResolveSkuParseStatus,
 )
 
 CENT = Decimal("0.01")
 ZERO = Decimal("0.00")
+POS_CUSTOMER_BY_PLATFORM = {SHOPEE_MY.display_name: "jh02-shopee"}
 
 
 def _encode_decimal(value: object) -> str:
@@ -226,6 +228,7 @@ def export_cross_platform_compact_barcode_json(summary: CrossPlatformProductSumm
     report = build_cross_platform_compact_barcode_report(summary)
     payload = {
         "schema_version": 2,
+        "pos_customer": POS_CUSTOMER_BY_PLATFORM.get(report.platform),
         "date_type": summary.date_type.value,
         "from_date": summary.from_date.isoformat() if summary.from_date else None,
         "to_date": summary.to_date.isoformat() if summary.to_date else None,
@@ -254,6 +257,7 @@ def export_cross_platform_compact_barcode_json(summary: CrossPlatformProductSumm
         "final_posting_authorized": False,
         "rules": [
             "Confirm POS, period, authorization and existing draft/posted entries before any write; reconcile interruptions before retry.",
+            "Select and verify the exact pos_customer code before entering sales; if null, stop and obtain the correct customer from the user. Never substitute a different customer.",
             "Checkpoint using report_id and row_id in source order; do not merge shared barcodes or invent identifiers. Verify product/NAV before entry.",
             "Use only supplied barcode or NAV lookup (manual_code is evidence for review); preserve leading zeros. For bundles use component identities, never parent NAV or report quantity.",
             "Use proposed_pricing only after verifying live POS controls, identity and authorization. line_discount_total is the whole entry discount; override already includes the negative source discount.",

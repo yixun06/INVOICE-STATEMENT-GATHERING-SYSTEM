@@ -476,6 +476,7 @@ def test_json_uses_shared_compact_report_and_exact_pos_quantities_and_money():
     raw = export_cross_platform_compact_barcode_json(summary)
     payload = json.loads(raw)
     assert payload["schema_version"] == 2
+    assert payload["pos_customer"] == "jh02-shopee"
     assert payload["platform"] == compact.platform
     assert payload["currency_code"] == compact.currency_code
     assert payload["reporting_period"] == compact.reporting_period
@@ -634,6 +635,8 @@ def test_agent_plan_holds_noncent_and_inconsistent_money_without_losing_source()
     payload = json.loads(export_cross_platform_compact_barcode_json(_summary(*rows, currency_code="S$")))
     exported = payload["rows"]
     assert payload["currency_code"] == "SGD"
+    assert payload["pos_customer"] is None
+    assert any("if null, stop" in rule for rule in payload["agent_policy"]["rules"])
     assert [r["execution"]["mode"] for r in exported] == ["review", "review", "standard", "review", "review"]
     for row in exported[:2]:
         assert "SOURCE_MONEY_NOT_EXACT" in row["execution"]["review_reasons"]
@@ -644,3 +647,14 @@ def test_agent_plan_holds_noncent_and_inconsistent_money_without_losing_source()
     assert exported[4]["execution"]["entries"] == []
     assert exported[4]["execution"]["scan_quantity"] is None
     assert payload["execution_summary"]["total_scan_quantity"] is None
+
+
+def test_pos_customer_is_market_scoped_and_checked_before_entry():
+    my = json.loads(export_cross_platform_compact_barcode_json(_summary(_row(1))))
+    sg = json.loads(export_cross_platform_compact_barcode_json(_summary(_row(1), currency_code="S$")))
+    assert my["pos_customer"] == "jh02-shopee"
+    assert sg["pos_customer"] is None
+    assert my["report_id"] != sg["report_id"]
+    assert any("Select and verify the exact pos_customer" in r for r in my["agent_policy"]["rules"])
+    assert not my["agent_policy"]["final_posting_authorized"]
+    assert not sg["agent_policy"]["final_posting_authorized"]

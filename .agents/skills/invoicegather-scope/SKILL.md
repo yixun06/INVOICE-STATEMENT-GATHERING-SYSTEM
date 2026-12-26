@@ -622,7 +622,9 @@ targets, review flags, and report controls. The Agent must never infer codes,
 round away discrepancies, merge shared barcodes, or post based on the file.
 Bundle allocations retain the existing PDF price-review gate. Review rows
 remain in totals, and any unproven scan quantity makes total scan quantity
-unknown. See README for the schema-2 contract. No new automatic POS writes,
+unknown. Shopee MY POS customer is fixed to `jh02-shopee` (PO decision
+2026-12-26); an unconfirmed market has a null customer and requires confirmation
+before entry. See README for the schema-2 contract. No new automatic POS writes,
 ledger or inventory changes are authorized.
 
 The reachable page contains only:
