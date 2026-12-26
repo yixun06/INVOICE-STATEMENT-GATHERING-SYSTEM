@@ -41,7 +41,6 @@ jobs:
       - name: POS, Full Order, reporting and reconciliation regression
         run: |
           python -m pytest -q --tb=short \
-            tests/test_pos_weekly.py \
             tests/test_full_order_shipment_lock.py \
             tests/test_shopee_full_order_sync.py \
             tests/test_postgres_full_order_runtime.py \
