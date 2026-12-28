@@ -565,3 +565,62 @@ def test_confirmation_totals_count_unique_orders_and_keep_exact_amounts(
     assert _confirmation_rows(plan) == [
         {"Source": source, "Orders": 1, "Qty": base_quantity + selected_quantity, "Sales subtotal": expected},
     ]
+
+
+def test_export_history_keeps_selected_batch_and_shows_frozen_order_and_product_views(monkeypatch):
+    from datetime import datetime, timezone
+    from src.invoice_app.ui import cross_platform_product_summary as ui
+
+    batches = [
+        {"batch_id": batch_id, "source": source,
+         "created_at": datetime(2026, 12, 28, tzinfo=timezone.utc),
+         "quantity": qty, "amount": Decimal(amount)}
+        for batch_id, source, qty, amount in (
+            ("newer", "Current period", 3, "12.00"),
+            ("older", "To Ship carry-over", 2, "13.00"),
+        )
+    ]
+    def order_rows(_repository, batch):
+        qty, amount = (2, "13.00") if batch == "older" else (3, "12.00")
+        return [{"order_id": f"ORDER-{batch}", "order_created_date": date(2026, 12, 26),
+                 "selected": batch == "older", "quantity": qty, "sales_amount": Decimal(amount)}]
+
+    def snapshot(_repository, batch):
+        qty, amount, price, discount = (2, "13.00", "7.00", "1.00") if batch == "older" else (3, "12.00", "4.00", "0.00")
+        return {"source_items": [{"order_id": f"ORDER-{batch}", "full_order_status": "Shipping"}],
+                "product_rows": [{"number": 1, "sku_code": f"SKU-{batch}", "nav": "00123",
+                                  "product_name": "Frozen product", "uom": "EA", "quantity": qty,
+                                  "unit_price": price, "discount_amount": discount, "amount": amount}]}
+
+    monkeypatch.setattr(ui, "pos_history", lambda _: batches)
+    monkeypatch.setattr(ui, "pos_history_files", lambda _, batch: (batch.encode(), b"pdf"))
+    monkeypatch.setattr(ui, "pos_history_orders", order_rows)
+    monkeypatch.setattr(ui, "pos_history_snapshot", snapshot)
+    app = AppTest.from_string("""
+from src.invoice_app.ui.cross_platform_product_summary import _render_pos_history
+_render_pos_history(None)
+""")
+    app.session_state["pos_last_export_batch"] = "older"
+    app.run()
+    assert not app.exception and app.selectbox[0].value == "older"
+    assert app.expander[0].proto.expanded
+    app.checkbox[0].check().run()
+    assert not app.exception and app.selectbox[0].value == "older"
+    assert app.expander[0].proto.expanded
+    assert [tab.label for tab in app.tabs] == ["Order Level", "Consolidated Product Summary"]
+    order, product = [table.value for table in app.dataframe]
+    assert order.iloc[0]["Order ID"] == "ORDER-older"
+    assert order.iloc[0]["POS Status"] == "Exported"
+    assert order.iloc[0]["Status at Export"] == "Shipping"
+    assert tuple(product.columns) == ui.PRODUCT_SUMMARY_COLUMNS
+    assert product.iloc[0]["SKU Code"] == "SKU-older"
+    assert product.iloc[0]["Original Sales"] == 14.0
+    assert order["Qty"].sum() == product["Qty"].sum() == 2
+    assert order["Sales Amount"].sum() == product["Amount"].sum() == 13.0
+    app.selectbox[0].select("newer").run()
+    app.checkbox[0].check().run()
+    assert not app.exception and app.selectbox[0].value == "newer"
+    assert app.expander[0].proto.expanded
+    assert app.dataframe[0].value.iloc[0]["Order ID"] == "ORDER-newer"
+    assert app.dataframe[1].value.iloc[0]["SKU Code"] == "SKU-newer"
+    assert app.dataframe[1].value["Amount"].sum() == 12.0
