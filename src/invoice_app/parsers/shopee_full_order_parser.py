@@ -123,6 +123,13 @@ def parse_shopee_full_order(
         raise ShopeeFullOrderParseError("Shopee Full Order workbook contains no order rows.")
     context = _detect_source_market(parsed)
     _validate_currency_evidence(parsed, context)
+    if context.key is MarketKey.SHOPEE_MY:
+        for row in parsed:
+            if row.product_subtotal < 0:
+                raise ShopeeFullOrderParseError(
+                    f"orders row {row.source_row_number} has a negative Product Subtotal. "
+                    "Verify the source sales amount before syncing."
+                )
     return ParsedShopeeFullOrder(
         market=context,
         source_filename=filename,
@@ -249,30 +256,34 @@ def _required_datetime(value: Any, row_number: int, field: str) -> datetime:
 def _required_quantity(value: Any, row_number: int) -> int:
     text = _text(value)
     try:
-        decimal = Decimal(text)
-        quantity = int(decimal)
-    except (InvalidOperation, ValueError):
-        quantity = 0
-    if quantity <= 0 or Decimal(quantity) != decimal:
-        raise ShopeeFullOrderParseError(
-            f"orders row {row_number} has invalid Quantity: {text!r}."
-        )
-    return quantity
+        quantity = Decimal(text)
+        if (quantity.is_finite() and 0 < quantity <= 2_147_483_647
+            and quantity == quantity.to_integral_value()):
+            return int(quantity)
+    except InvalidOperation:
+        pass
+    raise ShopeeFullOrderParseError(
+        f"orders row {row_number} has invalid Quantity: {text!r}. "
+        "Enter a finite positive whole number."
+    )
 
 
 def _required_money(value: Any, row_number: int) -> Decimal:
     text = _text(value).replace(",", "")
     try:
         amount = Decimal(text)
+        if not amount.is_finite():
+            raise InvalidOperation
+        if amount.as_tuple().exponent < -2:
+            raise ShopeeFullOrderParseError(
+                f"orders row {row_number} Product Subtotal has more than two decimals."
+            )
+        return amount.quantize(Decimal("0.01"))
     except InvalidOperation as error:
         raise ShopeeFullOrderParseError(
-            f"orders row {row_number} has invalid Product Subtotal: {text!r}."
+            f"orders row {row_number} has invalid Product Subtotal: {text!r}. "
+            "Enter a finite sales amount in decimal format."
         ) from error
-    if amount.as_tuple().exponent < -2:
-        raise ShopeeFullOrderParseError(
-            f"orders row {row_number} Product Subtotal has more than two decimals."
-        )
-    return amount.quantize(Decimal("0.01"))
 
 
 def _required_text(value: Any, row_number: int, field: str) -> str:

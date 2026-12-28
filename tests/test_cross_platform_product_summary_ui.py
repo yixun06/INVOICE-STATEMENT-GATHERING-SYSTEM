@@ -513,3 +513,55 @@ def test_pos_export_excludes_only_cancelled_and_uses_identical_table_json_pdf_ro
     pdf_text = " ".join(page.extract_text() for page in PdfReader(BytesIO(calls["pdf"])).pages)
     assert "SYNTH-START" in pdf_text
     assert ("SYNTH-END" in pdf_text) == (not cancelled)
+
+
+def test_tracking_bulk_selection_and_rerun_use_only_current_eligibility():
+    app = AppTest.from_string("""
+import streamlit as st
+from src.invoice_app.ui.cross_platform_product_summary import _render_tracking_selection
+_render_tracking_selection(st.session_state["eligible"])
+""")
+    app.session_state["eligible"] = {"READY-1", "READY-2"}
+    app.session_state["pos_to_ship_selection"] = ["EXPORTED", "CANCELLED", "CUTOVER-HOLD"]
+    app.run()
+    assert not app.exception
+    assert app.multiselect[0].value == []
+    assert app.multiselect[0].options == ["READY-1", "READY-2"]
+    app.button[0].click().run()
+    assert app.multiselect[0].value == ["READY-1", "READY-2"]
+    app.multiselect[0].set_value(["READY-2"]).run()
+    assert app.multiselect[0].value == ["READY-2"]
+
+    # Eligibility changes while the browser still has an older Select All button.
+    app.session_state["eligible"] = {"READY-1", "NEWLY-READY"}
+    app.button[0].click().run()
+    assert not app.exception
+    assert app.multiselect[0].value == ["READY-1"]
+    app.button[1].click().run()
+    assert app.multiselect[0].value == []
+    app.session_state["eligible"] = set()
+    app.run()
+    assert app.button[0].disabled and app.button[1].disabled and app.multiselect[0].disabled
+
+
+@pytest.mark.parametrize("source,ids,selected,base_quantity,selected_quantity,base_amount,selected_amount,expected", [
+    ("Current period", ("NORMAL", "NORMAL"), (), 3, 0, "18.00", "0.00", "RM 18.00"),
+    ("Selected To Ship orders", ("CARRY", "CARRY"), ("CARRY",), 0, 5, "0.00", "24.01", "RM 24.01"),
+])
+def test_confirmation_totals_count_unique_orders_and_keep_exact_amounts(
+    source, ids, selected, base_quantity, selected_quantity, base_amount, selected_amount, expected,
+):
+    from types import SimpleNamespace
+    from src.invoice_app.ui.cross_platform_product_summary import _confirmation_rows
+
+    summary = SimpleNamespace(currency_code="MYR", source_items=[
+        SimpleNamespace(order_id=order_id) for order_id in ids
+    ])
+    plan = SimpleNamespace(
+        summary=summary, selected=selected, base_quantity=base_quantity,
+        selected_quantity=selected_quantity, base_amount=Decimal(base_amount),
+        selected_amount=Decimal(selected_amount),
+    )
+    assert _confirmation_rows(plan) == [
+        {"Source": source, "Orders": 1, "Qty": base_quantity + selected_quantity, "Sales subtotal": expected},
+    ]

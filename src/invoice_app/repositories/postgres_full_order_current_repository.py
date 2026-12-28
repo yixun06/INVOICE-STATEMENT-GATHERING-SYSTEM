@@ -6,6 +6,7 @@ from src.invoice_app.services import analysis_perf as perf
 
 import logging
 import os
+from collections import Counter
 from datetime import date, datetime, timezone
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
@@ -21,6 +22,7 @@ from src.invoice_app.repositories.google_sheets_historical_invoice_repository im
 )
 from src.invoice_app.repositories.shopee_full_order_current_repository import (
     FullOrderCurrentSnapshot,
+    FullOrderSyncDecision,
     FullOrderSyncResult,
     FullOrderSyncStatus,
     _classify,
@@ -123,6 +125,71 @@ class PostgresFullOrderCurrentRepository:
                     "PostgreSQL Full Order sync readback did not match the intended snapshot."
                 )
         self._sync_disposable_fact_after_commit()
+        return result
+
+    def classify_with_pos_tracking(self, batch, evidence):
+        """Preview the same stale-order safeguards used at commit."""
+        from src.invoice_app.repositories import pos_to_ship_store as tracking
+
+        self._assert_syncable(batch)
+        if self._market != tracking.MARKET:
+            raise HistoricalInvoiceStorageError("POS tracking requires Shopee MY.")
+        with self._engine.connect().execution_options(isolation_level="REPEATABLE READ") as connection:
+            before = self._read_snapshot(connection)
+            if tracking.prior_receipt(connection, batch.source_hash):
+                return _replayed_pos_sync(batch, before)
+            result, _ = self._plan_with_pos_tracking(connection, batch, evidence, before)
+            return result
+
+    @staticmethod
+    def _plan_with_pos_tracking(connection, batch, evidence, before):
+        from src.invoice_app.repositories import pos_to_ship_store as tracking
+
+        retained = tracking.retained_statuses(connection, batch, evidence, before)
+        batch = _preserve_pos_item_order(batch, before)
+        if not retained:
+            return _plan_sync(batch, before)
+        active = replace(
+            batch,
+            orders=tuple(order for order in batch.orders if order.order_id not in retained),
+            items=tuple(item for item in batch.items if item.order_id not in retained),
+        )
+        result, planned = _plan_sync(active, before) if active.orders else (FullOrderSyncResult(()), before)
+        by_id = {decision.order_id: decision for decision in result.decisions}
+        stored = {order.order_id: order.order_status for order in before.orders}
+        for order in batch.orders:
+            if order.order_id in retained:
+                by_id[order.order_id] = FullOrderSyncDecision(
+                    order.market, order.order_id, FullOrderSyncStatus.CONFLICT,
+                    stored.get(order.order_id, ""), order.order_status, (retained[order.order_id],),
+                )
+        return FullOrderSyncResult(tuple(by_id[order.order_id] for order in batch.orders)), planned
+
+    def sync_with_pos_tracking(self, batch, evidence, *, actor):
+        """Commit the validated MY workbook and its tracking evidence together."""
+        from src.invoice_app.repositories import pos_to_ship_store as tracking
+
+        self._assert_syncable(batch)
+        if self._market != tracking.MARKET:
+            raise HistoricalInvoiceStorageError("POS tracking requires Shopee MY.")
+        current_written = False
+        with self._commit_lock.acquire(), self._engine.begin() as connection:
+            tracking.lock_pos_market(connection)
+            before = self._read_snapshot(connection)
+            if tracking.prior_receipt(connection, batch.source_hash):
+                return _replayed_pos_sync(batch, before)
+            result, planned = self._plan_with_pos_tracking(connection, batch, evidence, before)
+            expected = _canonical_snapshot(planned)
+            if result.has_writes:
+                self._write_expected(connection, before, expected, result)
+                if not _same_postgres_snapshot(self._read_snapshot(connection), expected):
+                    raise HistoricalInvoiceStorageError(
+                        "PostgreSQL Full Order sync readback did not match the intended snapshot."
+                    )
+                current_written = True
+            tracking.record_sync(connection, batch, evidence, before, expected, result.decisions, actor)
+        if current_written:
+            self._sync_disposable_fact_after_commit()
         return result
 
     def sync_missing_only(self, batch: FullOrderCurrentBatch) -> FullOrderSyncResult:
@@ -252,6 +319,34 @@ class PostgresFullOrderCurrentRepository:
                 "PostgreSQL Full Order runtime refuses a batch outside its configured market boundary."
             )
 
+
+
+
+def _preserve_pos_item_order(batch: FullOrderCurrentBatch, before: FullOrderCurrentSnapshot):
+    """Give equivalent Shopee MY tracking uploads the existing item positions."""
+    prior_items = before.items_by_identity()
+    incoming_items = FullOrderCurrentSnapshot(batch.orders, batch.items).items_by_identity()
+    items = []
+    for identity, incoming in incoming_items.items():
+        prior = prior_items.get(identity, ())
+        if (
+            len(incoming) > 1 and len(prior) == len(incoming)
+            and {item.item_index for item in incoming} == {item.item_index for item in prior}
+            and Counter(replace(item, item_index=0, resolve_sku_warning=None) for item in incoming)
+            == Counter(replace(item, item_index=0, resolve_sku_warning=None) for item in prior)
+        ):
+            items.extend(prior)
+        else:
+            items.extend(incoming)
+    return replace(batch, items=tuple(items))
+
+def _replayed_pos_sync(batch, before):
+    stored = {order.order_id: order.order_status for order in before.orders}
+    return FullOrderSyncResult(tuple(
+        FullOrderSyncDecision(order.market, order.order_id, FullOrderSyncStatus.UNCHANGED,
+                              stored.get(order.order_id, ""), order.order_status)
+        for order in batch.orders
+    ))
 
 def _canonical_snapshot(snapshot: FullOrderCurrentSnapshot) -> FullOrderCurrentSnapshot:
     return FullOrderCurrentSnapshot(
