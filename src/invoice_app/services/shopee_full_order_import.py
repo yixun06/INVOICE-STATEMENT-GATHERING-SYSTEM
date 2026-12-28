@@ -59,6 +59,15 @@ class ShopeeFullOrderMarketMismatch(ValueError):
         )
 
 
+
+def _pos_tracking_repository(parsed, repository):
+    from src.invoice_app.repositories.postgres_full_order_current_repository import (
+        PostgresFullOrderCurrentRepository,
+    )
+    from src.invoice_app.services.pos_to_ship_evidence import MARKET
+
+    return parsed.market.key.value == MARKET and isinstance(repository, PostgresFullOrderCurrentRepository)
+
 def inspect_shopee_full_order_upload(
     source: str | Path | bytes | bytearray | BinaryIO,
     *,
@@ -80,6 +89,7 @@ def review_shopee_full_order_upload(
     market: MarketContext | MarketKey | str,
     product_master: ProductPriceMaster,
     repository: ShopeeFullOrderCurrentRepository,
+    include_pos_tracking: bool = False,
 ) -> ShopeeFullOrderImportReview:
     expected_market = resolve_market_context(market)
     source_bytes, parsed = inspect_shopee_full_order_upload(
@@ -98,7 +108,15 @@ def review_shopee_full_order_upload(
     comparison_error = None
     try:
         if batch.orders:
-            preview = repository.classify(replace(batch, issues=()))
+            valid_batch = replace(batch, issues=())
+            if include_pos_tracking and _pos_tracking_repository(parsed, repository):
+                from src.invoice_app.services.pos_to_ship_evidence import read_order_evidence
+
+                preview = repository.classify_with_pos_tracking(
+                    valid_batch, read_order_evidence(source_bytes, parsed),
+                )
+            else:
+                preview = repository.classify(valid_batch)
             expected = {(order.market, order.order_id) for order in batch.orders}
             actual = {(decision.market, decision.order_id) for decision in preview.decisions}
             if actual != expected or len(preview.decisions) != len(expected) or preview.retained_count:
@@ -120,6 +138,7 @@ def refresh_shopee_full_order_review(
     *,
     product_master: ProductPriceMaster,
     repository: ShopeeFullOrderCurrentRepository,
+    include_pos_tracking: bool = False,
 ) -> ShopeeFullOrderImportReview:
     """Revalidate one retained Full Order source without any Current-data write."""
 
@@ -129,6 +148,7 @@ def refresh_shopee_full_order_review(
         market=review.parsed.market,
         product_master=product_master,
         repository=repository,
+        include_pos_tracking=include_pos_tracking,
     )
 
 
@@ -137,6 +157,7 @@ def commit_shopee_full_order_review(
     *,
     load_product_master: Callable[[], ProductPriceMaster],
     repository: ShopeeFullOrderCurrentRepository,
+    tracking_actor: str | None = None,
 ) -> FullOrderSyncResult:
     if not review.ready:
         raise ValueError("Shopee Full Order review is not ready to sync.")
@@ -155,6 +176,11 @@ def commit_shopee_full_order_review(
         raise ValueError(
             "Shopee Full Order Product Master resolution changed; validate again."
         )
+    if tracking_actor and _pos_tracking_repository(parsed, repository):
+        from src.invoice_app.services.pos_to_ship_evidence import read_order_evidence
+
+        evidence = read_order_evidence(review.source_bytes, parsed)
+        return repository.sync_with_pos_tracking(refreshed, evidence, actor=tracking_actor)
     return repository.sync(refreshed)
 
 

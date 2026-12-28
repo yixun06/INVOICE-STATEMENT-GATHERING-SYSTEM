@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping, MutableMapping
 from uuid import uuid4
 
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.invoice_app.services.statement_performance import measure
 
@@ -967,6 +968,7 @@ def _render_full_order_upload(platform: DataImportPlatform) -> None:
                         review,
                         product_master=master,
                         repository=settings.create_full_order_current_repository(),
+                        include_pos_tracking=True,
                     )
                 except (
                     ValueError,
@@ -1050,6 +1052,7 @@ def _render_full_order_upload(platform: DataImportPlatform) -> None:
         st.rerun()
 
 
+
 def _review_full_order_source(
     source: Any, source_filename: str, context: MarketContext
 ) -> ShopeeFullOrderImportReview:
@@ -1074,6 +1077,7 @@ def _review_full_order_source(
         market=context,
         product_master=master,
         repository=repository,
+        include_pos_tracking=True,
     )
 
 
@@ -4398,6 +4402,7 @@ def _render_full_order_review_and_sync() -> None:
             review,
             load_product_master=lambda: load_configured_product_price_master(context)[0],
             repository=settings.create_full_order_current_repository(),
+            tracking_actor=st.session_state.get("authenticated_username", "authenticated user"),
         )
         if result.has_writes:
             clear_cross_platform_reporting_snapshot_cache()
@@ -4410,6 +4415,8 @@ def _render_full_order_review_and_sync() -> None:
         ApplicationCommitInProgress,
     ) as error:
         st.error(f"Full Order sync failed before safe completion: {error}")
+    except SQLAlchemyError:
+        st.error("Full Order sync could not be confirmed. Check the PostgreSQL connection and tracking migration.")
     finally:
         end_workflow_activity(st.session_state)
     if st.session_state.get("full_order_sync_result") is not None:

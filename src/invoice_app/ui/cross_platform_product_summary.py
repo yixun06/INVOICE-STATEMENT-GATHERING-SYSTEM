@@ -1,12 +1,15 @@
-"""Live, read-only Consolidated Product Summary page."""
+"""Live Consolidated Product Summary and Shopee MY POS exports."""
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import date
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.invoice_app.repositories.google_sheets_historical_invoice_repository import (
     HistoricalInvoiceStorageError,
@@ -30,6 +33,14 @@ from src.invoice_app.services.uat2_data_settings import (
     configured_uat2_data_settings,
 )
 from src.invoice_app.services.market_context import SHOPEE_MY, resolve_market_context
+from src.invoice_app.repositories.postgres_full_order_current_repository import (
+    PostgresFullOrderCurrentRepository,
+)
+from src.invoice_app.services.pos_export import (
+    confirm_pos_export, historical_pos_summary, new_pos_request, pos_history, pos_history_files,
+    pos_history_orders, prepare_pos_export, read_pos_export_view,
+)
+from src.invoice_app.repositories.pos_to_ship_store import POS_HISTORICAL_CUTOFF
 from src.invoice_app.utils.monetary import format_currency, streamlit_currency_format
 
 
@@ -94,6 +105,10 @@ def render_cross_platform_product_summary(
         st.info(f"{platform} Consolidated Product Summary is not configured yet.")
         return
 
+    if snapshot is None and platform == SHOPEE_MY.display_name and date_type is CrossPlatformDateType.ORDER_CREATED:
+        _render_shopee_my_pos(date_range_col, all_dates)
+        return
+
     try:
         source = (
             snapshot
@@ -137,10 +152,30 @@ def render_cross_platform_product_summary(
             f"{date_type.calendar_label}s."
         )
         return
+    _render_product_table(summary_frame, currency_code)
+    st.download_button(
+        "Export as JSON File",
+        export_cross_platform_compact_barcode_json(summary),
+        file_name="consolidated-product-summary-compact-barcode.json",
+        mime="application/json",
+        icon=":material/data_object:",
+        type="primary",
+    )
+    st.download_button(
+        "Export Compact Barcode PDF",
+        export_cross_platform_compact_barcode_pdf(summary),
+        file_name="consolidated-product-summary-compact-barcode.pdf",
+        mime="application/pdf",
+        icon=":material/qr_code_2:",
+    )
+
+
+
+def _render_product_table(summary_frame, currency_code, *, key="cross_platform_product_summary_table_v2"):
     st.dataframe(
         summary_frame,
         hide_index=True,
-        key="cross_platform_product_summary_table_v2",
+        key=key,
         column_order=PRODUCT_SUMMARY_COLUMNS,
         column_config={
             "No.": st.column_config.NumberColumn("No.", format="%d", width="small"),
@@ -164,21 +199,232 @@ def render_cross_platform_product_summary(
         },
         height=320,
     )
-    st.download_button(
-        "Export as JSON File",
-        export_cross_platform_compact_barcode_json(summary),
-        file_name="consolidated-product-summary-compact-barcode.json",
-        mime="application/json",
-        icon=":material/data_object:",
-        type="primary",
-    )
-    st.download_button(
-        "Export Compact Barcode PDF",
-        export_cross_platform_compact_barcode_pdf(summary),
-        file_name="consolidated-product-summary-compact-barcode.pdf",
-        mime="application/pdf",
-        icon=":material/qr_code_2:",
-    )
+
+
+def _render_shopee_my_pos(date_range_col, all_dates):
+    try:
+        repository = configured_uat2_data_settings(SHOPEE_MY).create_full_order_current_repository()
+        if not isinstance(repository, PostgresFullOrderCurrentRepository):
+            st.error("Shopee MY POS tracking requires PostgreSQL.")
+            return
+        view = read_pos_export_view(repository)
+    except (HistoricalInvoiceStorageError, SQLAlchemyError):
+        st.error("Shopee MY POS tracking is unavailable. Check the PostgreSQL connection and tracking migration.")
+        return
+
+    with date_range_col:
+        date_range = _render_date_filter_options(
+            view.dates, platform=SHOPEE_MY.display_name,
+            date_type=CrossPlatformDateType.ORDER_CREATED, all_dates=all_dates,
+        )
+    _render_current_period_pos(repository, view, date_range)
+
+    st.subheader("To Ship Order Tracking")
+    st.caption("All dates. Export selected shipped orders in a separate POS batch.")
+    selectable = view.selectable
+    _render_tracking_dashboard(view.trackers, selectable)
+    selected = _render_tracking_selection(selectable)
+    try:
+        plan = prepare_pos_export(view, None, selected)
+    except CrossPlatformProductSummaryError as error:
+        st.error(str(error))
+    else:
+        st.caption(
+            f"Selected · {len(plan.selected):,} orders · {plan.selected_quantity:,} units · "
+            f"{format_currency(plan.selected_amount, 'MYR')}"
+        )
+        if st.button("Export Selected To Ship as JSON", type="primary", disabled=not plan.selected):
+            _confirm_pos_dialog(repository, plan, new_pos_request())
+    _render_tracking_table(view.trackers, selectable)
+    if view.holds:
+        with st.expander(f"Other orders requiring review ({len(view.holds)})"):
+            st.dataframe([
+                {"Order ID": row["order_id"], "Order Date": row["order_created_date"],
+                 "Status": row["raw_status"], "Review": row["reason"]}
+                for row in view.holds
+            ], hide_index=True)
+    _render_pos_history(repository)
+
+
+def _render_current_period_pos(repository, view, date_range):
+    try:
+        plan = prepare_pos_export(view, date_range)
+    except CrossPlatformProductSummaryError as error:
+        st.error(str(error))
+        return
+    frame = _summary_frame(plan.summary)
+    _render_summary_dashboard(frame, currency_code="MYR")
+    st.subheader("Product Summary")
+    if frame.empty:
+        st.info("No eligible orders for this export.")
+    else:
+        _render_product_table(frame, "MYR")
+    with st.container(horizontal=True):
+        json_clicked = st.button("Export as JSON File", type="primary", disabled=frame.empty)
+        pdf_clicked = st.button("Export Compact Barcode PDF", disabled=frame.empty)
+    if date_range and date_range[0] <= POS_HISTORICAL_CUTOFF:
+        with st.expander("Historical orders through 25 Dec 2026 · view only"):
+            try:
+                historical = historical_pos_summary(view, date_range)
+                if historical:
+                    _render_product_table(_summary_frame(historical), "MYR", key="pos_history_products")
+                else:
+                    st.info("No shipped orders in this historical date range.")
+            except CrossPlatformProductSummaryError as error:
+                st.error(str(error))
+    if json_clicked or pdf_clicked:
+        _confirm_pos_dialog(repository, plan, new_pos_request())
+
+
+def _render_tracking_selection(selectable):
+    key = "pos_to_ship_selection"
+    selected = [order_id for order_id in st.session_state.get(key, ()) if order_id in selectable]
+    st.session_state[key] = selected
+    options = sorted(selectable)
+    with st.container(horizontal=True, gap="small"):
+        st.button(
+            "Select All Eligible", disabled=len(selected) == len(options),
+            on_click=st.session_state.__setitem__, args=(key, options),
+        )
+        st.button(
+            "Clear Selection", disabled=not selected,
+            on_click=st.session_state.__setitem__, args=(key, []),
+        )
+    return st.multiselect("Select eligible orders", options, key=key, disabled=not options)
+
+
+def _tracking_status(row, selectable):
+    if row["batch_id"] is not None:
+        return "Exported"
+    if row["order_id"] in selectable:
+        return "Ready for export"
+    if row["decision"] != "ACCEPTED":
+        return "Review required"
+    return {"CANCELLED": "Cancelled", "TO_SHIP": "Awaiting shipment",
+            "UNPAID": "Unpaid"}.get(row["canonical_status"], "Review required")
+
+
+def _render_tracking_dashboard(trackers, selectable):
+    counts = Counter(_tracking_status(row, selectable) for row in trackers)
+    columns = st.columns(4, gap="small")
+    for column, label, status in zip(
+        columns,
+        ("Ready to export", "Pending shipment", "Cancelled", "Needs review"),
+        ("Ready for export", "Awaiting shipment", "Cancelled", "Review required"),
+    ):
+        column.metric(label, counts[status], border=True)
+    st.caption(f"Exported tracked orders · {counts['Exported']:,} · See Export History below")
+
+
+def _render_tracking_table(trackers, selectable):
+    pending = [row for row in trackers if row["batch_id"] is None]
+    if not pending:
+        st.info("No pending tracked orders.")
+        return
+
+    st.dataframe([
+        {
+            "Order ID": row["order_id"],
+            "POS Status": _tracking_status(row, selectable),
+            "Previous Status": row["previous_status"],
+            "Current Status": row["raw_status"],
+            "Order Date": row["order_created_date"],
+            "Qty": row["quantity"],
+            "Sales Amount": _as_number(row["sales_amount"]) if row["sales_amount"] is not None else None,
+            "Review": row["reason"],
+        }
+        for row in sorted(pending, key=lambda row: row["order_id"] not in selectable)
+    ], hide_index=True, height=min(330, 38 + 35 * len(pending)), column_config={
+        "Order ID": st.column_config.TextColumn(pinned=True),
+        "Order Date": st.column_config.DateColumn(format="DD MMM YYYY"),
+        "Qty": st.column_config.NumberColumn(format="%d", width="small"),
+        "Sales Amount": st.column_config.NumberColumn(format=streamlit_currency_format("MYR")),
+        "Review": st.column_config.TextColumn(width="medium"),
+    })
+
+
+def _confirmation_rows(plan):
+    return [{
+        "Source": "Selected To Ship orders" if plan.selected else "Current period",
+        "Orders": len({row.order_id for row in plan.summary.source_items}),
+        "Qty": plan.base_quantity + plan.selected_quantity,
+        "Sales subtotal": format_currency(plan.base_amount + plan.selected_amount, plan.summary.currency_code),
+    }]
+
+
+@st.dialog("Confirm POS export", width="medium")
+def _confirm_pos_dialog(repository, plan, request_id):
+    if plan.selected:
+        st.write("Generate a separate JSON export for these selected To Ship orders.")
+    else:
+        st.write("Generate JSON and Compact Barcode PDF files for the current-period orders.")
+    st.dataframe(_confirmation_rows(plan), hide_index=True, column_config={
+        "Sales subtotal": st.column_config.TextColumn(alignment="right"),
+    })
+    st.caption("Exported means the files were generated. Verify the actual POS bill before re-entry.")
+    with st.form("pos_export_confirmation", border=False, enter_to_submit=False):
+        with st.container(horizontal=True, gap="small"):
+            confirmed = st.form_submit_button("Confirm export", type="primary")
+            cancelled = st.form_submit_button("Cancel")
+    if cancelled:
+        st.rerun()
+    if confirmed:
+        try:
+            batch_id = confirm_pos_export(
+                repository, plan, request_id,
+                actor=st.session_state.get("authenticated_username", "authenticated user"),
+            )
+        except CrossPlatformProductSummaryError as error:
+            st.error(str(error))
+        except Exception:
+            st.error("Export could not be confirmed. Check Export History before retrying.")
+        else:
+            st.session_state["pos_last_export_batch"] = batch_id
+            st.rerun()
+
+
+def _render_pos_history(repository):
+    try:
+        history = pos_history(repository)
+        with st.expander(f"Export History ({len(history)})", expanded=bool(st.session_state.get("pos_last_export_batch"))):
+            if not history:
+                st.caption("No confirmed exports.")
+                return
+            st.caption("Verify the actual POS bill before re-entry. A confirmed export records file creation.")
+            by_id = {row["batch_id"]: row for row in history}
+
+            def label(batch_id):
+                row = by_id[batch_id]
+                amount = format_currency(row["amount"], "MYR")
+                local_time = row["created_at"].astimezone(ZoneInfo("Asia/Kuala_Lumpur"))
+                return f"{row['source']} · {local_time:%d %b %Y %H:%M} MYT · {row['quantity']} units · {amount} · {str(batch_id)[:8]}"
+
+            newest = st.session_state.pop("pos_last_export_batch", history[0]["batch_id"])
+            chosen = st.selectbox(
+                "Confirmed export batch", list(by_id), format_func=label,
+                index=list(by_id).index(newest) if newest in by_id else 0,
+                key=f"pos_history_batch_{newest}",
+            )
+            json_file, pdf_file = pos_history_files(repository, chosen)
+            with st.container(horizontal=True):
+                st.download_button(
+                    "Download JSON", json_file, file_name=f"pos-export-{chosen}.json",
+                    mime="application/json", on_click="ignore",
+                )
+                st.download_button(
+                    "Download Compact Barcode PDF", pdf_file, file_name=f"pos-export-{chosen}.pdf",
+                    mime="application/pdf", on_click="ignore",
+                )
+            if st.checkbox("Show orders in this batch", key=f"pos_history_orders_{chosen}"):
+                st.dataframe([
+                    {"Order ID": row["order_id"], "Order Date": row["order_created_date"],
+                     "Source": "Selected tracked" if row["selected"] else "Current period",
+                     "Qty": row["quantity"], "Amount": format_currency(row["sales_amount"], "MYR")}
+                    for row in pos_history_orders(repository, chosen)
+                ], hide_index=True, height=240)
+    except SQLAlchemyError:
+        st.error("Export History is temporarily unavailable.")
+
 
 
 def _render_platform_filter():
@@ -219,7 +465,13 @@ def _render_date_filters(
     date_type: CrossPlatformDateType,
     all_dates: bool,
 ) -> tuple[date, date] | None:
-    options = snapshot.available_dates(platform, date_type)
+    return _render_date_filter_options(
+        snapshot.available_dates(platform, date_type),
+        platform=platform, date_type=date_type, all_dates=all_dates,
+    )
+
+
+def _render_date_filter_options(options, *, platform, date_type, all_dates):
     key = f"{_DATE_RANGE_KEY}_{platform}_{date_type.name}"
     if not options:
         st.date_input("From Date / To Date", value=(), key=f"{key}_empty", disabled=True)
