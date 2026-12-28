@@ -176,6 +176,18 @@ def pos_history_files(repository, batch_id):
 
 
 
+def pos_history_snapshot(repository, batch_id):
+    """Read the immutable report at confirmation time, never rebuild from live orders."""
+    with repository._engine.connect() as connection:
+        row = store.execute(connection, """
+            SELECT snapshot_version, report_snapshot FROM pos_export_batches
+            WHERE market = :market AND batch_id = :batch_id
+        """, batch_id=batch_id).one()
+        if row.snapshot_version != 1:
+            raise CrossPlatformProductSummaryError("Unsupported historical report snapshot version.")
+        return row.report_snapshot
+
+
 def pos_history_orders(repository, batch_id):
     with repository._engine.connect() as connection:
         return store.rows(connection, """

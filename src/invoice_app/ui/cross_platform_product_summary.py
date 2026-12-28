@@ -38,7 +38,7 @@ from src.invoice_app.repositories.postgres_full_order_current_repository import 
 )
 from src.invoice_app.services.pos_export import (
     confirm_pos_export, historical_pos_summary, new_pos_request, pos_history, pos_history_files,
-    pos_history_orders, prepare_pos_export, read_pos_export_view,
+    pos_history_orders, pos_history_snapshot, prepare_pos_export, read_pos_export_view,
 )
 from src.invoice_app.repositories.pos_to_ship_store import POS_HISTORICAL_CUTOFF
 from src.invoice_app.utils.monetary import format_currency, streamlit_currency_format
@@ -386,7 +386,9 @@ def _confirm_pos_dialog(repository, plan, request_id):
 def _render_pos_history(repository):
     try:
         history = pos_history(repository)
-        with st.expander(f"Export History ({len(history)})", expanded=bool(st.session_state.get("pos_last_export_batch"))):
+        # Keep the expansion default stable across widget reruns. The user can
+        # still collapse it manually; a one-shot export flag must not close it.
+        with st.expander(f"Export History ({len(history)})", expanded=bool(history)):
             if not history:
                 st.caption("No confirmed exports.")
                 return
@@ -399,11 +401,14 @@ def _render_pos_history(repository):
                 local_time = row["created_at"].astimezone(ZoneInfo("Asia/Kuala_Lumpur"))
                 return f"{row['source']} · {local_time:%d %b %Y %H:%M} MYT · {row['quantity']} units · {amount} · {str(batch_id)[:8]}"
 
-            newest = st.session_state.pop("pos_last_export_batch", history[0]["batch_id"])
+            batch_key = "pos_history_batch"
+            newest = st.session_state.pop("pos_last_export_batch", None)
+            if newest in by_id:
+                st.session_state[batch_key] = newest
+            elif st.session_state.get(batch_key) not in by_id:
+                st.session_state[batch_key] = next(iter(by_id))
             chosen = st.selectbox(
-                "Confirmed export batch", list(by_id), format_func=label,
-                index=list(by_id).index(newest) if newest in by_id else 0,
-                key=f"pos_history_batch_{newest}",
+                "Confirmed export batch", list(by_id), format_func=label, key=batch_key,
             )
             json_file, pdf_file = pos_history_files(repository, chosen)
             with st.container(horizontal=True):
@@ -416,14 +421,54 @@ def _render_pos_history(repository):
                     mime="application/pdf", on_click="ignore",
                 )
             if st.checkbox("Show orders in this batch", key=f"pos_history_orders_{chosen}"):
-                st.dataframe([
-                    {"Order ID": row["order_id"], "Order Date": row["order_created_date"],
-                     "Source": "Selected tracked" if row["selected"] else "Current period",
-                     "Qty": row["quantity"], "Amount": format_currency(row["sales_amount"], "MYR")}
-                    for row in pos_history_orders(repository, chosen)
-                ], hide_index=True, height=240)
-    except SQLAlchemyError:
+                orders = pos_history_orders(repository, chosen)
+                snapshot = pos_history_snapshot(repository, chosen)
+                _render_pos_history_details(orders, snapshot, chosen)
+    except (SQLAlchemyError, CrossPlatformProductSummaryError):
         st.error("Export History is temporarily unavailable.")
+
+
+def _render_pos_history_details(orders, snapshot, chosen):
+    # Source status and product rows are frozen at the time of export.
+    status_by_order = {
+        item["order_id"]: item.get("full_order_status")
+        for item in snapshot["source_items"]
+    }
+    order_tab, product_tab = st.tabs(["Order Level", "Consolidated Product Summary"])
+    with order_tab:
+        st.caption(f"{len(orders):,} orders · Status at the time of export")
+        st.dataframe([
+            {"Order ID": row["order_id"], "POS Status": "Exported",
+             "Status at Export": status_by_order.get(row["order_id"]),
+             "Order Date": row["order_created_date"],
+             "Source": "To Ship carry-over" if row["selected"] else "Current period",
+             "Qty": row["quantity"], "Sales Amount": _as_number(row["sales_amount"])}
+            for row in orders
+        ], hide_index=True, height=min(330, 38 + 35 * len(orders)), column_config={
+            "Order ID": st.column_config.TextColumn(pinned=True),
+            "Order Date": st.column_config.DateColumn(format="DD MMM YYYY"),
+            "Qty": st.column_config.NumberColumn(format="%d", width="small"),
+            "Sales Amount": st.column_config.NumberColumn(format=streamlit_currency_format("MYR")),
+        }, key=f"pos_history_order_table_{chosen}")
+    with product_tab:
+        st.caption("Frozen product summary from this confirmed export, not current order data.")
+        frame = _history_product_frame(snapshot)
+        _render_summary_dashboard(frame, currency_code="MYR")
+        _render_product_table(frame, "MYR", key=f"pos_history_product_table_{chosen}")
+
+
+def _history_product_frame(snapshot):
+    rows = [
+        {"No.": row["number"], "SKU Code": row["sku_code"], "NAV": row["nav"],
+         "Description": row["product_name"], "Qty": row["quantity"], "UOM": row["uom"] or "EA",
+         "Unit Price": _as_number(Decimal(row["unit_price"])),
+         "Original Sales": _as_number(Decimal(row["unit_price"]) * row["quantity"]),
+         "Disc Amt": _as_number(Decimal(row["discount_amount"])),
+         "Amount": _as_number(Decimal(row["amount"]))}
+        for row in snapshot["product_rows"]
+    ]
+    return pd.DataFrame(rows, columns=PRODUCT_SUMMARY_COLUMNS)
+
 
 
 
