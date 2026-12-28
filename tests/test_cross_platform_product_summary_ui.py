@@ -624,3 +624,60 @@ _render_pos_history(None)
     assert app.dataframe[0].value.iloc[0]["Order ID"] == "ORDER-newer"
     assert app.dataframe[1].value.iloc[0]["SKU Code"] == "SKU-newer"
     assert app.dataframe[1].value["Amount"].sum() == 12.0
+
+
+def test_ordinary_summary_restores_historical_query_and_downloads_without_tracking_overlap(monkeypatch):
+    from src.invoice_app.repositories.shopee_full_order_current_repository import FullOrderCurrentSnapshot
+    from src.invoice_app.services.pos_export import PosExportView, ordinary_product_summary
+    from src.invoice_app.ui import cross_platform_product_summary as ui
+    from test_pos_to_ship_tracking import current_batch, line, workbook
+
+    older = date(2026, 12, 20)
+    newer = date(2026, 12, 26)
+    batch = current_batch(workbook(
+        line("OLD-ORDINARY", "Shipping", older, qty=2, subtotal="13.00"),
+        line("NEW-ORDINARY", "Delivered", newer, qty=3, subtotal="12.00", second_item=True),
+        line("OLD-TRACKED", "Shipping", older),
+        line("EXPORTED-TRACKED", "Shipping", newer),
+        line("PENDING", "To Ship", newer),
+        line("CANCELLED", "Cancelled", newer),
+        line("UNPAID", "Unpaid", newer),
+    ))
+    view = PosExportView(
+        FullOrderCurrentSnapshot(batch.orders, batch.items),
+        ({"order_id": "OLD-TRACKED"}, {"order_id": "EXPORTED-TRACKED", "batch_id": "frozen"}),
+        (), frozenset({"OLD-ORDINARY", "EXPORTED-TRACKED"}),
+    )
+    summary = ordinary_product_summary(view, (older, newer))
+    assert {item.order_id for item in summary.source_items} == {"OLD-ORDINARY", "NEW-ORDINARY"}
+    assert {item.order_id for item in ordinary_product_summary(view, (older, older)).source_items} == {"OLD-ORDINARY"}
+    assert {item.order_id for item in ordinary_product_summary(view, (newer, newer)).source_items} == {"NEW-ORDINARY"}
+    assert not ordinary_product_summary(view, None).source_items
+    files = {}
+    original_download = ui.st.download_button
+    def capture(label, data, **kwargs):
+        files[label] = data
+        return original_download(label, data, **kwargs)
+    monkeypatch.setattr(ui.st, "download_button", capture)
+    app = AppTest.from_string("""
+import streamlit as st
+from src.invoice_app.ui.cross_platform_product_summary import _render_current_period_pos
+_render_current_period_pos(None, st.session_state['view'], st.session_state['date_range'])
+""")
+    app.session_state['view'] = view
+    app.session_state['date_range'] = (older, newer)
+    app.run()
+    assert not app.exception and not app.error
+    assert not app.expander
+    table = app.dataframe[0].value
+    assert table['Qty'].sum() == 5
+    assert table['Amount'].sum() == 25.0
+    assert {row["seller_sku"] for row in json.loads(files['Export as JSON File'])['rows']} == {"SKU-1", "SKU-2"}
+    totals = json.loads(files['Export as JSON File'])['execution_summary']
+    assert totals['report_quantity'] == 5 and Decimal(totals['amount']) == Decimal('25.00')
+    pdf_text = ' '.join(page.extract_text() for page in PdfReader(BytesIO(files['Export Compact Barcode PDF'])).pages)
+    assert '25.00' in pdf_text
+    app.session_state['date_range'] = (older, older)
+    app.run()
+    assert not app.exception and app.dataframe[0].value['Amount'].sum() == 13.0
+    assert Decimal(json.loads(files['Export as JSON File'])['execution_summary']['amount']) == Decimal('13.00')
