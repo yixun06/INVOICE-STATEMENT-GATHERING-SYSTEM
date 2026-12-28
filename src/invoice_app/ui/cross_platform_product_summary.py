@@ -37,10 +37,9 @@ from src.invoice_app.repositories.postgres_full_order_current_repository import 
     PostgresFullOrderCurrentRepository,
 )
 from src.invoice_app.services.pos_export import (
-    confirm_pos_export, historical_pos_summary, new_pos_request, pos_history, pos_history_files,
+    confirm_pos_export, ordinary_product_summary, new_pos_request, pos_history, pos_history_files,
     pos_history_orders, pos_history_snapshot, prepare_pos_export, read_pos_export_view,
 )
-from src.invoice_app.repositories.pos_to_ship_store import POS_HISTORICAL_CUTOFF
 from src.invoice_app.utils.monetary import format_currency, streamlit_currency_format
 
 
@@ -248,32 +247,29 @@ def _render_shopee_my_pos(date_range_col, all_dates):
 
 def _render_current_period_pos(repository, view, date_range):
     try:
-        plan = prepare_pos_export(view, date_range)
+        summary = ordinary_product_summary(view, date_range)
+        frame = _summary_frame(summary)
     except CrossPlatformProductSummaryError as error:
         st.error(str(error))
         return
-    frame = _summary_frame(plan.summary)
     _render_summary_dashboard(frame, currency_code="MYR")
     st.subheader("Product Summary")
     if frame.empty:
-        st.info("No eligible orders for this export.")
-    else:
-        _render_product_table(frame, "MYR")
+        st.info("No committed shipped orders match the selected dates.")
+        return
+    _render_product_table(frame, "MYR")
+    st.caption("Ordinary sales report · Verify existing POS bills before entering a downloaded report. Tracked To Ship orders are excluded.")
     with st.container(horizontal=True):
-        json_clicked = st.button("Export as JSON File", type="primary", disabled=frame.empty)
-        pdf_clicked = st.button("Export Compact Barcode PDF", disabled=frame.empty)
-    if date_range and date_range[0] <= POS_HISTORICAL_CUTOFF:
-        with st.expander("Historical orders through 25 Dec 2026 · view only"):
-            try:
-                historical = historical_pos_summary(view, date_range)
-                if historical:
-                    _render_product_table(_summary_frame(historical), "MYR", key="pos_history_products")
-                else:
-                    st.info("No shipped orders in this historical date range.")
-            except CrossPlatformProductSummaryError as error:
-                st.error(str(error))
-    if json_clicked or pdf_clicked:
-        _confirm_pos_dialog(repository, plan, new_pos_request())
+        st.download_button(
+            "Export as JSON File", export_cross_platform_compact_barcode_json(summary),
+            file_name="consolidated-product-summary-compact-barcode.json",
+            mime="application/json", icon=":material/data_object:", type="primary", on_click="ignore",
+        )
+        st.download_button(
+            "Export Compact Barcode PDF", export_cross_platform_compact_barcode_pdf(summary),
+            file_name="consolidated-product-summary-compact-barcode.pdf", mime="application/pdf",
+            icon=":material/qr_code_2:", on_click="ignore",
+        )
 
 
 def _render_tracking_selection(selectable):

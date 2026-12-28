@@ -179,6 +179,7 @@ def record_sync(connection, batch, evidence, before, after, decisions, actor):
         SELECT order_id FROM pos_export_batch_orders
         WHERE market = :market AND order_id = ANY(:order_ids)
     """, order_ids=order_ids)}
+    registered_ids = tracker_ids.copy()
     # Include To Ship evidence from the same file in tracking before checking late arrivals.
     tracker_ids.update(order.order_id for order in batch.orders
                        if canonical_status(order.order_status) == "TO_SHIP")
@@ -251,13 +252,22 @@ def record_sync(connection, batch, evidence, before, after, decisions, actor):
             # A later missing-field hold must not replace a locked-facts or refund dispute.
             assessment = ObservationDecision(previous["decision"], previous["reason"])
 
-        if status == "TO_SHIP":
+        # A stale post-cutover workbook must not move an already observed
+        # ordinary shipment into the carry-over queue. Ordinary report downloads
+        # are intentionally repeatable, so there may be no ordinary allocation.
+        # Preserve the original historical seed and previously tracked/allocated IDs.
+        register_to_ship = status == "TO_SHIP" and not (
+            assessment.status == "STALE" and was_shipped
+            and order.order_created_date > POS_HISTORICAL_CUTOFF
+            and order_id not in registered_ids and order_id not in allocated_ids
+        )
+        if register_to_ship:
             _register(connection, order, batch.source_hash)
 
         # When the first observed To Ship comes from an older workbook, retain it
         # as history and keep the existing Current status as the newest observation.
         historical_registration = (
-            status == "TO_SHIP" and assessment.status == "STALE" and baseline and previous is None
+            register_to_ship and assessment.status == "STALE" and baseline and previous is None
         )
         if baseline and previous is None and not historical_registration:
             observations.append(baseline)

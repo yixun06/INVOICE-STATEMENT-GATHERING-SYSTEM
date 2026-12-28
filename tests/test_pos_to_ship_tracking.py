@@ -651,3 +651,16 @@ def test_shipped_multiset_permutation_preserves_pos_eligibility_and_multiplicity
     assert view(repository).selectable == {order_id}
     plan = pos_export.prepare_pos_export(view(repository), None, (order_id,))
     assert (plan.base_quantity, plan.selected_quantity, plan.selected_amount) == (0, 5, Decimal("24.50"))
+
+
+def test_stale_post_cutover_to_ship_cannot_move_an_ordinary_shipment_to_carryover(repository):
+    sync(repository, line("ORDINARY-SHIPPED", "Shipping", WEEK))
+    before = pos_export.ordinary_product_summary(view(repository), (WEEK, WEEK))
+    assert {item.order_id for item in before.source_items} == {"ORDINARY-SHIPPED"}
+    sync(repository, line("ORDINARY-SHIPPED", "To Ship", WEEK))
+    state = view(repository)
+    assert "ORDINARY-SHIPPED" not in {row["order_id"] for row in state.trackers}
+    assert "ORDINARY-SHIPPED" not in state.selectable
+    assert pos_export.ordinary_product_summary(state, (WEEK, WEEK)) == before
+    with repository._engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM pos_to_ship_order_observations WHERE decision='STALE'")) == 1

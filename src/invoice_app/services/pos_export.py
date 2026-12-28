@@ -212,15 +212,23 @@ def _summary(view, ids, date_range):
     )
 
 
-def historical_pos_summary(view, date_range):
-    if not date_range:
-        return None
-    start, end = date_range
-    identities = {
-        order.order_id for order in view.current.orders
-        if shipment_stage(order.order_status) and start <= order.order_created_date <= min(end, store.POS_HISTORICAL_CUTOFF)
-    }
-    return _summary(view, identities, date_range) if identities else None
+def ordinary_product_summary(view, date_range):
+    """Ordinary date-filtered reporting; downloads never allocate or mark a POS bill.
+
+    Only the permanent tracking identity separates carry-over from ordinary
+    sales. Historical dates and previous ordinary downloads stay reportable.
+    The lower tracked export retains its separate immutable allocation ledger.
+    """
+    identities = set()
+    if date_range:
+        start, end = date_range
+        tracked = {row["order_id"] for row in view.trackers}
+        identities = {
+            order.order_id for order in view.current.orders
+            if order.market == store.MARKET and start <= order.order_created_date <= end
+            and shipment_stage(order.order_status) and order.order_id not in tracked
+        }
+    return _summary(view, identities, date_range)
 
 
 def _totals(items):
