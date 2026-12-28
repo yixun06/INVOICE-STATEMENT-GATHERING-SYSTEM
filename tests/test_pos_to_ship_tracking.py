@@ -415,7 +415,7 @@ def test_exact_export_parity_recovery_and_overlap(tracked):
         ordinary_batch, carryover_batch = ordinary_result.result(), carryover_result.result()
     assert ordinary_batch != carryover_batch
     assert {row["batch_id"]: row["source"] for row in pos_export.pos_history(repository)} == {
-        ordinary_batch: "Current period", carryover_batch: "To Ship carry-over",
+        ordinary_batch: "Current period", carryover_batch: "Pending shipment carry-over",
     }
 
     payload_keys = []
@@ -653,14 +653,198 @@ def test_shipped_multiset_permutation_preserves_pos_eligibility_and_multiplicity
     assert (plan.base_quantity, plan.selected_quantity, plan.selected_amount) == (0, 5, Decimal("24.50"))
 
 
-def test_stale_post_cutover_to_ship_cannot_move_an_ordinary_shipment_to_carryover(repository):
+@pytest.mark.parametrize("old_status", ["To Ship", "Unpaid"])
+def test_stale_post_cutover_pending_cannot_move_an_ordinary_shipment_to_carryover(repository, old_status):
     sync(repository, line("ORDINARY-SHIPPED", "Shipping", WEEK))
     before = pos_export.ordinary_product_summary(view(repository), (WEEK, WEEK))
     assert {item.order_id for item in before.source_items} == {"ORDINARY-SHIPPED"}
-    sync(repository, line("ORDINARY-SHIPPED", "To Ship", WEEK))
+    sync(repository, line("ORDINARY-SHIPPED", old_status, WEEK))
     state = view(repository)
     assert "ORDINARY-SHIPPED" not in {row["order_id"] for row in state.trackers}
     assert "ORDINARY-SHIPPED" not in state.selectable
     assert pos_export.ordinary_product_summary(state, (WEEK, WEEK)) == before
     with repository._engine.connect() as connection:
         assert connection.scalar(text("SELECT count(*) FROM pos_to_ship_order_observations WHERE decision='STALE'")) == 1
+
+
+def _group_lines(prefix, status, count, quantity, cents):
+    """Synthetic order IDs, preserving only aggregate reconciliation controls."""
+    return tuple(
+        line(f"{prefix}-{index:03}", status, HISTORICAL_FROM + timedelta(days=index % 7),
+             qty=quantity // count + (index < quantity % count),
+             subtotal=str(Decimal(cents // count + (index < cents % count)) / 100))
+        for index in range(count)
+    )
+
+
+def _update_status(rows, status):
+    return tuple(line(row[0], status, row[3].date(), qty=row[8], subtotal=row[9])
+                 for row in rows)
+
+
+def test_realistic_week_controls_567_order_cutover_and_no_duplicate_export(repository, tmp_path, monkeypatch):
+    # All IDs are fabricated; only the reviewed aggregate controls are used.
+    settled = _group_lines("SETTLED", "Shipping", 126, 239, 524571)
+    posted = (*settled, *_group_lines("POSTED", "Shipping", 285, 581, 1368523))
+    posted_cancel = _group_lines("POSTED-CANCEL", "Shipping", 1, 1, 1752)
+    posted_unpaid_cancel = _group_lines("POSTED-UNPAID-CANCEL", "Unpaid", 2, 2, 7014)
+    posted_unpaid_pending = _group_lines("POSTED-UNPAID-PENDING", "Unpaid", 1, 4, 4441)
+    ready = _group_lines("READY", "To Ship", 106, 279, 730592)
+    still_pending = _group_lines("PENDING", "To Ship", 2, 9, 18573)
+    pending_cancel = _group_lines("PENDING-CANCEL", "To Ship", 1, 2, 1960)
+    old_cancel = _group_lines("CANCELLED", "Cancelled", 43, 75, 203376)
+    old = (*posted, *posted_cancel, *posted_unpaid_cancel, *posted_unpaid_pending,
+           *ready, *still_pending, *pending_cancel, *old_cancel)
+    assert len(old) == 567
+    # Existing committed Current from before rollout, without any tracker rows.
+    assert repository.sync(current_batch(workbook(*old))).new_count == 567
+    assert not view(repository).trackers
+
+    from src.invoice_app.services.financial_fact_poc import FactSnapshot, OrderFact, build_fact_report
+    from src.invoice_app.services.shopee_analysis import AnalysisDateBasis, ShopeeAnalysisFilters, ReconciliationStatus
+
+    released = {row[0]: Decimal(337088 // 126 + (i < 337088 % 126)) / 100
+                for i, row in enumerate(settled)}
+    initial = repository.read_snapshot()
+    initial_items = initial.items_by_identity()
+    facts = tuple(
+        OrderFact(order.market, order.order_id, order.order_created_date,
+                  "AVAILABLE" if order.order_id in released else "MISSING_STATEMENT",
+                  date(2026, 12, 28) if order.order_id in released else None,
+                  released.get(order.order_id), 2 if order.order_id in released else 0,
+                  released[order.order_id] - sum(item.product_subtotal for item in initial_items[(order.market, order.order_id)])
+                  if order.order_id in released else Decimal("0"), Decimal("0"), Decimal("0"),
+                  released[order.order_id] - sum(item.product_subtotal for item in initial_items[(order.market, order.order_id)])
+                  if order.order_id in released else Decimal("0"))
+        for order in initial.orders
+    )
+    filters = ShopeeAnalysisFilters(AnalysisDateBasis.ORDER_CREATED, HISTORICAL_FROM, HISTORICAL_TO)
+    def analysis(snapshot):
+        return build_fact_report(FactSnapshot("shopee_my", snapshot, facts, (), (), 1), filters)
+    prior_report = analysis(initial)
+    assert (prior_report.total_orders, prior_report.units_sold, prior_report.product_sales) == (
+        412, 821, Decimal("18948.46"))
+    write_cutover_allowlist(tmp_path / "cutover.json", monkeypatch,
+                            *(row[0] for row in (*ready, *still_pending, *pending_cancel)))
+    latest = (
+        *posted, *_update_status(posted_cancel, "Cancelled"),
+        *_update_status(posted_unpaid_cancel, "Cancelled"),
+        *_update_status(posted_unpaid_pending, "To Ship"),
+        *_update_status(ready, "Shipping"), *still_pending,
+        *_update_status(pending_cancel, "Cancelled"), *old_cancel,
+    )
+    result = sync(repository, *latest)
+    assert {row.order_id for row in result.conflicts} == {posted_cancel[0][0]}
+    assert result.status_only_count == 1
+    state = view(repository)
+    assert len(state.current.orders) == 567
+    assert len(state.trackers) == 112  # 109 original To Ship + 3 original Unpaid
+    assert state.selectable == {row[0] for row in ready}
+    assert state.historical_review == {row[0] for row in (*posted_unpaid_cancel, *posted_unpaid_pending)}
+    assert all(row["canonical_status"] != "UNPAID" for row in state.trackers)
+    assert next(row for row in state.trackers if row["order_id"] == posted_unpaid_pending[0][0])["previous_status"] == "Unpaid"
+    assert next(row for row in state.holds if row["order_id"] == posted_cancel[0][0])["raw_status"] == "Cancelled"
+    ordinary = pos_export.ordinary_product_summary(state, (HISTORICAL_FROM, HISTORICAL_TO))
+    carry = pos_export.prepare_pos_export(state, None, tuple(state.selectable))
+    ordinary_ids = {row.order_id for row in ordinary.source_items}
+    carry_ids = {row.order_id for row in carry.summary.source_items}
+    assert not ordinary_ids & carry_ids
+    assert len(ordinary_ids) == 411 and len(carry_ids) == 106
+    assert carry.selected_quantity == 279 and carry.selected_amount == Decimal("7305.92")
+    assert sum(row.quantity for row in ordinary.product_rows) + carry.selected_quantity == 1099
+    assert sum(row.amount for row in ordinary.product_rows) + carry.selected_amount == Decimal("26236.86")
+    final_report = analysis(state.current)
+    assert (final_report.total_orders, final_report.units_sold, final_report.product_sales) == (
+        517, 1099, Decimal("26236.86"))
+    for report in (prior_report, final_report):
+        assert report.settled_orders == 126
+        assert report.released_amount == report.expected_released_amount == Decimal("3370.88")
+        assert report.reconciliation_counts[ReconciliationStatus.MISMATCH] == 0
+        assert report.reconciliation_counts[ReconciliationStatus.RECONCILED] == 126
+    # Same old upload cannot regress status, re-add a shipped ordinary order,
+    # or resurrect a cancellation.
+    sync(repository, *old)
+    assert view(repository).selectable == carry_ids
+    assert pos_export.ordinary_product_summary(view(repository), (HISTORICAL_FROM, HISTORICAL_TO)) == ordinary
+    request = pos_export.new_pos_request()
+    batch_id = pos_export.confirm_pos_export(repository, carry, request, actor="synthetic")
+    frozen = pos_export.pos_history_files(repository, batch_id)
+    assert pos_export.confirm_pos_export(repository, carry, request, actor="synthetic") == batch_id
+    assert pos_export.pos_history_files(repository, batch_id) == frozen
+    assert view(repository).selectable == set()
+    assert pos_export.ordinary_product_summary(view(repository), (HISTORICAL_FROM, HISTORICAL_TO)) == ordinary
+
+
+@pytest.mark.parametrize("intermediate", [None, "To Ship"])
+def test_new_unpaid_remains_tracking_identity_after_shipment(repository, intermediate):
+    raw = workbook(line("NEW-UNPAID", "Unpaid", WEEK))
+    assert sync(repository, raw=raw).new_count == 1
+    state = view(repository)
+    assert state.trackers[0]["canonical_status"] == "UNPAID"
+    assert not state.selectable
+    if intermediate:
+        assert sync(repository, line("NEW-UNPAID", intermediate, WEEK)).updated_count == 1
+    assert sync(repository, line("NEW-UNPAID", "Shipping", WEEK)).updated_count == 1
+    state = view(repository)
+    assert state.selectable == {"NEW-UNPAID"}
+    assert not pos_export.ordinary_product_summary(state, (WEEK, WEEK)).source_items
+    sync(repository, raw=raw)
+    assert view(repository).selectable == {"NEW-UNPAID"}
+
+
+def test_post_export_verified_cancel_keeps_frozen_batch_and_visible_review(repository):
+    sync(repository, line("EXPORTED", "Unpaid", WEEK))
+    sync(repository, line("EXPORTED", "Shipping", WEEK))
+    state = view(repository)
+    plan = pos_export.prepare_pos_export(state, None, ("EXPORTED",))
+    batch = pos_export.confirm_pos_export(repository, plan, pos_export.new_pos_request(), actor="synthetic")
+    before = repository.read_snapshot()
+    frozen = pos_export.pos_history_files(repository, batch)
+    result = sync(repository, line("EXPORTED", "Cancelled", WEEK))
+    assert result.status_only_count == 1
+    state = view(repository)
+    assert state.current.items == before.items
+    assert state.current.orders[0].order_status == "Cancelled"
+    assert state.trackers[0]["decision"] == "REVIEW"
+    assert state.trackers[0]["batch_id"] == batch
+    assert not state.selectable
+    assert pos_export.pos_history_files(repository, batch) == frozen
+    assert sync(repository, line("EXPORTED", "Delivered", WEEK)).conflicts
+    assert view(repository).current.orders[0].order_status == "Cancelled"
+    assert view(repository).trackers[0]["raw_status"] == "Cancelled"
+    # A revised cancelled workbook cannot mutate the frozen shipment items.
+    assert sync(repository, line("EXPORTED", "Cancelled", WEEK, subtotal="10.26")).conflicts
+    assert view(repository).current.items == before.items
+    assert pos_export.pos_history_files(repository, batch) == frozen
+
+
+def test_disputed_after_shipment_cancel_blocks_ordinary_download_without_rewriting(repository):
+    sync(repository, line("ORDINARY", "Shipping", WEEK))
+    before = repository.read_snapshot()
+    result = sync(repository, line("ORDINARY", "Cancelled", WEEK, subtotal="10.26"))
+    assert result.conflicts
+    state = view(repository)
+    assert state.current == before
+    assert state.holds[0]["raw_status"] == "Cancelled"
+    assert not pos_export.ordinary_product_summary(state, (WEEK, WEEK)).source_items
+
+@pytest.mark.parametrize("legacy_shipped", [False, True])
+def test_legacy_accepted_unpaid_without_tracking_never_becomes_ordinary(repository, legacy_shipped):
+    sync(repository, line("LEGACY", "Unpaid", WEEK))
+    if legacy_shipped:
+        sync(repository, line("LEGACY", "Shipping", WEEK))
+    # Simulate the previous version's absent registration, not a production migration.
+    with repository._engine.begin() as connection:
+        connection.execute(text("DELETE FROM pos_to_ship_order_tracking WHERE order_id='LEGACY'"))
+    state = view(repository)
+    assert not state.trackers
+    assert state.holds[0]["pending_registration"]
+    assert not pos_export.ordinary_product_summary(state, (WEEK, WEEK)).source_items
+    next_status = "Delivered" if legacy_shipped else "Shipping"
+    sync(repository, line("LEGACY", next_status, WEEK))
+    state = view(repository)
+    assert {row["order_id"] for row in state.trackers} == {"LEGACY"}
+    assert not pos_export.ordinary_product_summary(state, (WEEK, WEEK)).source_items
+    assert state.selectable == (set() if legacy_shipped else {"LEGACY"})
+    if legacy_shipped:
+        assert "verify any prior POS entry" in state.trackers[0]["reason"]

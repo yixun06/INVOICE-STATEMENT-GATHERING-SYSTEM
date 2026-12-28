@@ -11,7 +11,7 @@ from src.invoice_app.repositories.shopee_full_order_current_repository import (
     FullOrderCurrentSnapshot, FullOrderSyncStatus,
 )
 from src.invoice_app.services.pos_to_ship_evidence import (
-    EVENT_HEADERS, MARKET, STAGE, ObservationDecision, OrderEvidence,
+    EVENT_HEADERS, MARKET, PENDING_STATUSES, STAGE, ObservationDecision, OrderEvidence,
     canonical_status, item_facts_digest, observation_decision, refund_signals,
 )
 
@@ -126,7 +126,7 @@ def _latest(connection, *, accepted_only=False, order_ids=None):
         order_ids=order_ids if order_ids is not None else [])}
 
 
-def retained_statuses(connection, batch, evidence, before):
+def retained_statuses(connection, batch, evidence, before, *, verified_cancellations=None):
     """Recognize per-order regressions before planning writes to Current."""
     incoming_ids = [order.order_id for order in batch.orders]
     accepted = _latest(connection, accepted_only=True, order_ids=incoming_ids)
@@ -163,12 +163,23 @@ def retained_statuses(connection, batch, evidence, before):
                 retained[order.order_id] = assessment.reason
             elif existing and order.order_created_date != existing.order_created_date:
                 retained[order.order_id] = "Order creation date differs from Current"
+            elif (
+                verified_cancellations is not None and status == "CANCELLED"
+                and existing is not None
+                and (STAGE.get(current_status, 0) > 0 or current_status == "CANCELLED")
+                and prior is not None and STAGE.get(prior["canonical_status"], 0) > 0
+                and assessment.status == "REVIEW" and not assessment.blocks_current
+                and item_facts_digest(before_items.get((order.market, order.order_id), ()))
+                    == item_facts_digest(incoming)
+            ):
+                verified_cancellations.add(order.order_id)
     return retained
 
 
 def record_sync(connection, batch, evidence, before, after, decisions, actor):
     _record_import(connection, batch, actor)
     order_ids = [order.order_id for order in batch.orders]
+    incoming_ids = set(order_ids)
     latest = _latest(connection, order_ids=order_ids)
     accepted = _latest(connection, accepted_only=True, order_ids=order_ids)
     tracker_ids = {row["order_id"] for row in rows(connection, """
@@ -180,9 +191,23 @@ def record_sync(connection, batch, evidence, before, after, decisions, actor):
         WHERE market = :market AND order_id = ANY(:order_ids)
     """, order_ids=order_ids)}
     registered_ids = tracker_ids.copy()
-    # Include To Ship evidence from the same file in tracking before checking late arrivals.
+    # A prior committed pending status is evidence too, even when the next
+    # validated workbook skips the intermediate To Ship observation.
+    prior_pending = {
+        order.order_id for order in before.orders
+        if order.order_id in incoming_ids and canonical_status(order.order_status) in PENDING_STATUSES
+    }
+    # Older software could record an ACCEPTED Unpaid observation without
+    # registering its tracking identity. Preserve that source evidence on the
+    # next valid upload instead of treating its later shipment as ordinary.
+    observed_pending = {row["order_id"] for row in rows(connection, """
+        SELECT DISTINCT order_id FROM pos_to_ship_order_observations
+        WHERE market = :market AND order_id = ANY(:order_ids)
+          AND decision = 'ACCEPTED' AND canonical_status IN ('UNPAID', 'TO_SHIP')
+    """, order_ids=order_ids)}
+    tracker_ids.update(prior_pending | observed_pending)
     tracker_ids.update(order.order_id for order in batch.orders
-                       if canonical_status(order.order_status) == "TO_SHIP")
+                       if canonical_status(order.order_status) in PENDING_STATUSES)
     closed_periods = rows(connection, """
         SELECT DISTINCT from_date, to_date FROM pos_export_batches
         WHERE market = :market AND from_date IS NOT NULL AND base_quantity > 0
@@ -207,18 +232,23 @@ def record_sync(connection, batch, evidence, before, after, decisions, actor):
         baseline = None
         if prior is None and current and stored_items.get(identity):
             current_status = canonical_status(current.order_status)
-            if STAGE.get(current_status, 0) > 0 or current_status == "CANCELLED":
+            if (STAGE.get(current_status, 0) > 0 or current_status == "CANCELLED"
+                or current_status in PENDING_STATUSES):
                 baseline = _existing_order_evidence(current, stored_items[identity], "CURRENT_BEFORE_SYNC")
                 prior = baseline
         new_evidence = evidence[order_id]
         assessment = observation_decision(prior, status, new_evidence, item_facts, refund_signals(incoming))
+        # A verified cancellation may be REVIEW rather than ACCEPTED because
+        # the external POS bill needs manual follow-up. Its Current status is
+        # nevertheless terminal: older uploads must not replace that latest
+        # visible cancellation with the raw status of an earlier observation.
+        if current and canonical_status(current.order_status) == "CANCELLED" and status in STAGE:
+            assessment = ObservationDecision("STALE", "A terminal cancellation is already recorded.")
         if assessment.status != "STALE":
             sync_decision = decisions[order_id]
             if current and current.order_created_date != order.order_created_date:
                 assessment = ObservationDecision("REVIEW", "Order creation date differs from Current")
             elif sync_decision.status is FullOrderSyncStatus.CONFLICT and assessment.status == "ACCEPTED":
-                # Full Order does not recognize Unpaid for writes. Tracking can
-                # observe it, while eligibility still requires committed shipment.
                 same_shipment_stage = (
                     current is not None and STAGE.get(status, 0) > 0
                     and canonical_status(current.order_status) == status
@@ -227,11 +257,11 @@ def record_sync(connection, batch, evidence, before, after, decisions, actor):
                         "Incoming status is not a recognized forward shipment transition.",
                     )
                 )
-                if status != "UNPAID" and not same_shipment_stage:
+                if not same_shipment_stage:
                     assessment = ObservationDecision(
                         "REVIEW", "Full Order conflict: " + " ".join(sync_decision.review_reasons)
                     )
-            elif (assessment.status == "ACCEPTED" and status != "UNPAID"
+            elif (assessment.status == "ACCEPTED"
                   and (order_id not in after_orders or item_facts_digest(after_items.get(identity, ())) != item_facts)):
                 assessment = ObservationDecision(
                     "REVIEW", "Observed product facts differ from committed Full Order lines"
@@ -252,22 +282,34 @@ def record_sync(connection, batch, evidence, before, after, decisions, actor):
             # A later missing-field hold must not replace a locked-facts or refund dispute.
             assessment = ObservationDecision(previous["decision"], previous["reason"])
 
-        # A stale post-cutover workbook must not move an already observed
-        # ordinary shipment into the carry-over queue. Ordinary report downloads
-        # are intentionally repeatable, so there may be no ordinary allocation.
-        # Preserve the original historical seed and previously tracked/allocated IDs.
-        register_to_ship = status == "TO_SHIP" and not (
+        # Accepted pending history that predates registration is not a
+        # rejected stale import. If an old build already showed its shipment
+        # as ordinary, hold the change for manual POS verification rather than
+        # immediately permitting a potentially duplicate carry-over export.
+        legacy_review = (
+            order_id in observed_pending and order_id not in registered_ids
+            and order_id not in allocated_ids and current is not None
+            and canonical_status(current.order_status) not in PENDING_STATUSES
+            and order.order_created_date > POS_HISTORICAL_CUTOFF
+        )
+        if legacy_review:
+            assessment = ObservationDecision("REVIEW", "Prior pending observation predates tracking; verify any prior POS entry.")
+        # A rejected stale post-cutover workbook must not move an already
+        # observed ordinary shipment into the carry-over queue.
+        register_pending = (status in PENDING_STATUSES or order_id in prior_pending
+                            or order_id in observed_pending) and not (
             assessment.status == "STALE" and was_shipped
             and order.order_created_date > POS_HISTORICAL_CUTOFF
             and order_id not in registered_ids and order_id not in allocated_ids
+            and order_id not in observed_pending
         )
-        if register_to_ship:
-            _register(connection, order, batch.source_hash)
+        if register_pending:
+            _register(connection, current if order_id in prior_pending else order, batch.source_hash)
 
-        # When the first observed To Ship comes from an older workbook, retain it
+        # When the first observed pending state comes from an older workbook, retain it
         # as history and keep the existing Current status as the newest observation.
         historical_registration = (
-            register_to_ship and assessment.status == "STALE" and baseline and previous is None
+            register_pending and assessment.status == "STALE" and baseline and previous is None
         )
         if baseline and previous is None and not historical_registration:
             observations.append(baseline)
@@ -301,7 +343,7 @@ def view_state(connection):
             SELECT raw_status FROM pos_to_ship_order_observations o
             WHERE o.market = t.market AND o.order_id = t.order_id
                 AND ((o.observation_id < current.observation_id AND o.decision = 'ACCEPTED')
-                    OR (o.decision = 'STALE' AND o.canonical_status = 'TO_SHIP'))
+                    OR (o.decision = 'STALE' AND o.canonical_status IN ('UNPAID', 'TO_SHIP')))
                 AND o.canonical_status <> current.canonical_status
             ORDER BY (o.decision = 'ACCEPTED') DESC, observation_id DESC LIMIT 1
         ) previous ON true
@@ -324,5 +366,26 @@ def view_state(connection):
           )
         ORDER BY o.order_created_date, o.order_id
     """)
+    # Read-only guard during upgrade: accepted pending evidence written by an
+    # earlier version is not ordinary sales even before a fresh import can
+    # register it. Keep it visible as a review hold instead of backfilling
+    # database rows from a reporting read.
+    legacy_pending = rows(connection, """
+        SELECT DISTINCT ON (o.order_id) o.order_id, o.order_created_date, o.raw_status
+        FROM pos_to_ship_order_observations o
+        WHERE o.market = :market AND o.decision = 'ACCEPTED'
+          AND o.canonical_status IN ('UNPAID', 'TO_SHIP')
+          AND NOT EXISTS (
+              SELECT 1 FROM pos_to_ship_order_tracking t
+              WHERE t.market = o.market AND t.order_id = o.order_id
+          )
+        ORDER BY o.order_id, o.observation_id DESC
+    """)
+    legacy_ids = {row["order_id"] for row in legacy_pending}
+    held = [row for row in held if row["order_id"] not in legacy_ids]
+    held.extend({
+        **row, "reason": "Prior pending observation predates tracking; import a fresh workbook and verify prior POS entry.",
+        "pending_registration": True,
+    } for row in legacy_pending)
     allocated = rows(connection, "SELECT order_id FROM pos_export_batch_orders WHERE market = :market")
     return trackers, held, {row["order_id"] for row in allocated}

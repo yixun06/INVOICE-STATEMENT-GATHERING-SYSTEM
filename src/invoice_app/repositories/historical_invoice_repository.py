@@ -151,7 +151,7 @@ def source_fingerprint_v2_from_values(
     platform, order_id = _identity(platform, order_id)
     source_hash = _text(source_hash)
     if not source_hash:
-        raise ValueError("source_hash is required to create a V2 source_fingerprint.")
+        raise ValueError("source_hash is required to create a source fingerprint.")
     payload = {
         "version": 2,
         "platform": platform,

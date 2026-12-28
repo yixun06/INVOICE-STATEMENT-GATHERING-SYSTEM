@@ -426,9 +426,9 @@ def prepare_v2_statement_commit_plan(
         raise ValueError("statement_batch_id is required.")
     _validate_statement_row_identity(statement)
     if reconciliation.statement_validation_issues:
-        raise StatementCommitBlocked("V2 Statement validation contains blocking issues.")
+        raise StatementCommitBlocked("Statement validation contains blocking issues.")
     if not reconciliation.coverage.valid:
-        raise StatementCommitBlocked("V2 product coverage is incomplete or overlapping.")
+        raise StatementCommitBlocked("Statement product coverage is incomplete or overlapping.")
 
     invoice_orders = tuple(
         order for order in invoice_orders if order.platform == persisted_platform
@@ -446,7 +446,7 @@ def prepare_v2_statement_commit_plan(
     statement_order_ids = {row.order_id for row in statement.order_rows}
     if set(results_by_order) != statement_order_ids:
         raise StatementCommitBlocked(
-            "V2 order coverage does not equal Statement order coverage."
+            "Reconciliation order coverage does not match Statement order coverage."
         )
 
     comparisons: list[StatementOrderComparison] = []
@@ -458,11 +458,11 @@ def prepare_v2_statement_commit_plan(
             )
         if not result.evidence.coverage.valid:
             raise StatementCommitBlocked(
-                f"{row.order_id}: V2 product coverage is invalid."
+                f"{row.order_id}: Statement product coverage is invalid."
             )
         if result.summary.identity_scope is IdentityScope.UNRESOLVED:
             raise StatementCommitBlocked(
-                f"{row.order_id}: V2 product identity is unresolved."
+                f"{row.order_id}: Statement product identity is unresolved."
             )
         if not result.summary.merchandise_reconciled:
             raise StatementCommitBlocked(
@@ -516,16 +516,16 @@ def prepare_v2_statement_commit_plan(
         for identity in result.evidence.identities:
             if identity.identity_scope is IdentityScope.UNRESOLVED:
                 raise StatementCommitBlocked(
-                    f"{result.evidence.order_id}: unresolved V2 identity cannot commit."
+                    f"{result.evidence.order_id}: unresolved Statement identity cannot commit."
                 )
             for member in identity.statement_members:
                 if member in planned_statement_members:
                     raise StatementCommitBlocked(
-                        "V2 Statement member is consumed more than once."
+                        "Statement member is consumed more than once."
                     )
                 if member not in source_rows:
                     raise StatementCommitBlocked(
-                        "V2 Statement source member is missing: "
+                        "Statement source member is missing: "
                         f"{member.source_row_number}."
                     )
                 planned_statement_members.add(member)
@@ -538,25 +538,25 @@ def prepare_v2_statement_commit_plan(
                     or not identity.allocation_resolved
                 ):
                     raise StatementCommitBlocked(
-                        "V2 ITEM requires exactly one resolved source pair."
+                        "ITEM requires exactly one resolved source pair."
                     )
                 statement_member, invoice_member = identity.selected_pairs[0]
                 if statement_member != identity.statement_members[0]:
                     raise StatementCommitBlocked(
-                        "V2 ITEM selected Statement member is outside its identity."
+                        "ITEM selected Statement member is outside its identity."
                     )
                 if invoice_member != identity.invoice_members[0]:
                     raise StatementCommitBlocked(
-                        "V2 ITEM selected Invoice member is outside its identity."
+                        "ITEM selected Invoice member is outside its identity."
                     )
                 key = (invoice_member.order_id, invoice_member.item_index)
                 if key in item_targets:
                     raise StatementCommitBlocked(
-                        f"V2 ITEM duplicates Invoice target {key!r}."
+                        f"ITEM duplicates Invoice target {key!r}."
                     )
                 if key not in items_by_key:
                     raise StatementCommitBlocked(
-                        f"V2 ITEM target is missing: {key!r}."
+                        f"ITEM target is missing: {key!r}."
                     )
                 edge = next(
                     (
@@ -569,7 +569,7 @@ def prepare_v2_statement_commit_plan(
                 )
                 if edge is None:
                     raise StatementCommitBlocked(
-                        "V2 ITEM selected pair has no compatible edge evidence."
+                        "ITEM selected pair has no compatible edge evidence."
                     )
                 source_row = source_rows[statement_member]
                 product_price, refund_amount = _required_sku_money(source_row)
@@ -596,10 +596,10 @@ def prepare_v2_statement_commit_plan(
                 continue
 
             if identity.identity_scope is not IdentityScope.GROUP:
-                raise StatementCommitBlocked("Unsupported V2 identity scope.")
+                raise StatementCommitBlocked("Unsupported identity scope.")
             if identity.selected_pairs or identity.allocation_resolved:
                 raise StatementCommitBlocked(
-                    "V2 GROUP must remain physically unallocated."
+                    "GROUP must remain physically unallocated."
                 )
             if (
                 identity.perfect_matching_count < 2
@@ -607,18 +607,18 @@ def prepare_v2_statement_commit_plan(
                 or len(identity.statement_members) != len(identity.invoice_members)
             ):
                 raise StatementCommitBlocked(
-                    "V2 GROUP lacks multiple complete valid allocations."
+                    "GROUP lacks multiple complete valid allocations."
                 )
             for invoice_member in identity.invoice_members:
                 key = (invoice_member.order_id, invoice_member.item_index)
                 if key in group_targets:
                     raise StatementCommitBlocked(
-                        f"V2 GROUP duplicates protected target {key!r}."
+                        f"GROUP duplicates protected target {key!r}."
                     )
                 item = items_by_key.get(key)
                 if item is None:
                     raise StatementCommitBlocked(
-                        f"V2 GROUP protected target is missing: {key!r}."
+                        f"GROUP protected target is missing: {key!r}."
                     )
                 group_targets[key] = ProtectedInvoiceItemStatementFields(
                     order_id=item.order_id,
@@ -643,12 +643,12 @@ def prepare_v2_statement_commit_plan(
 
     if planned_statement_members != set(source_rows):
         raise StatementCommitBlocked(
-            "V2 plan does not cover every Statement SKU source member exactly once."
+            "Reconciliation plan does not cover every Statement SKU source member exactly once."
         )
     overlap = item_targets & set(group_targets)
     if overlap:
         raise StatementCommitBlocked(
-            f"V2 ITEM and GROUP targets overlap: {sorted(overlap)!r}."
+            f"ITEM and GROUP targets overlap: {sorted(overlap)!r}."
         )
 
     comparison_tuple = tuple(comparisons)
@@ -680,7 +680,7 @@ def prepare_v2_statement_commit_plan(
     )
     if len(order_updates) != len(comparison_tuple):
         raise StatementCommitBlocked(
-            "V2 order update lacks a settlement difference."
+            "Order update lacks a settlement difference."
         )
     insert_bundles = tuple(canonical_inserts)
     insert_orders = tuple(bundle.order for bundle in insert_bundles)
@@ -1721,7 +1721,7 @@ def _v2_item_match_method(method: str) -> str:
     tokens = tuple(token for token in method.split("|") if token)
     if not tokens or any(token not in labels for token in tokens):
         raise StatementCommitBlocked(
-            f"Unsupported V2 ITEM match method: {method!r}."
+            f"Unsupported ITEM match method: {method!r}."
         )
     return " + ".join(labels[token] for token in tokens)
 

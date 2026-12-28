@@ -1,4 +1,4 @@
-# InvoiceGather
+# InvoiceGather · Production v1.0
 
 InvoiceGather is a Streamlit-based **reconciliation and evidence system** for
 Shopee, Lazada, and ZENXIN source documents. It validates Invoice-derived
@@ -6,6 +6,25 @@ business data, persists that data as the operational **Zenxin DB**, and
 reconciles Shopee Weekly Statements against it. It is not a general ledger,
 credit-note engine, or a workflow that requires a separate ERP/warehouse
 database.
+
+## Release control
+
+The user-visible application release is **Production v1.0**, defined in
+`src/invoice_app/config.py`. A formal release is published only after the
+approved local regression, PR CI and review pass. Tag and record the exact
+approved Main commit as `v1.0` at publication; verify the deployed revision
+before reporting completion. Existing database schema, migration and export
+contract versions are independent of the application release and are not renamed.
+
+Shopee MY POS exports split ordinary date-filtered shipped orders from
+all-date Pending Shipment Tracking. Once valid prior Unpaid or To Ship evidence
+is recorded, the order belongs permanently to the tracking workflow, not the
+ordinary report. Only shipped tracked orders can be allocated to a new immutable
+export batch; historical orders still require the existing verified unposted
+allowlist. Cancellations do not generate a new POS sales export or automatic
+reversal. Analysis excludes Unpaid, To Ship and Cancelled from Order Created
+sales; authoritative released Statement evidence remains in Payout Date
+reconciliation even if an order later cancels.
 
 ## Features
 
@@ -19,7 +38,7 @@ database.
 - Platform-level Excel export with `Summary`, `Orders`, and `Products` sheets
 - Batch-specific archive storage and review handling
 - Shopee Weekly Statement native-XLSX ingestion, native Summary and
-  financial-component evidence, Reconciliation V2, guarded Commit, and
+  financial-component evidence, Reconciliation, guarded Commit, and
   readback verification
 - Committed-period Weekly Billing Product Summary and Financial Summary preview,
   with one two-sheet Excel export
@@ -28,13 +47,13 @@ database.
 
 ```text
 Invoice PDF → Validate → Commit Zenxin DB
-Shopee Statement → Upload → Reconcile → Review → V2-aware Commit → Readback
+Shopee Statement → Upload → Reconcile → Review → guarded Commit → Readback
 
 Weekly Billing Product Summary → Finance testing
 Later: Statement Financial Summary → Analysis
 ```
 
-Reconciliation V2 keeps product identity, merchandise value, final seller
+Reconciliation keeps product identity, merchandise value, final seller
 settlement, and item allocation distinct:
 
 - Identity scope: `ITEM`, `GROUP`, or `UNRESOLVED`.
@@ -49,9 +68,9 @@ settlement, and item allocation distinct:
   are separate events and never rewrite original Invoice Income, Final Amount,
   or Refund.
 
-The real Streamlit Validate path is integrated with V2. Statement Commit
+The real Streamlit Validate path is integrated with reconciliation. Statement Commit
 fresh-reads Invoice data and Product Master under the shared commit lock,
-reruns V2, compares the reviewed evidence fingerprint, makes one atomic Google
+reruns reconciliation, compares the reviewed evidence fingerprint, makes one atomic Google
 Sheets write, and verifies the result by readback. If the evidence is stale,
 it makes zero writes and requires a new review.
 

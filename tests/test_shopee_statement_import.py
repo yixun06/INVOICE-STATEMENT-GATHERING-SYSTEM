@@ -1879,7 +1879,7 @@ def test_data_import_statement_review_is_compact_and_commit_ready(
     app.run(timeout=20)
 
     assert app.exception == []
-    assert "Reconciliation V2 review" in {
+    assert "Reconciliation review" in {
         element.value for element in app.subheader
     }
     review_table = next(
@@ -1898,13 +1898,13 @@ def test_data_import_statement_review_is_compact_and_commit_ready(
     app.session_state["data_import_step"] = 5
     app.run(timeout=20)
 
-    assert "Reconciliation V2 review" not in {
+    assert "Reconciliation review" not in {
         element.value for element in app.subheader
     }
     commit = next(button for button in app.button if button.label == "Commit Statement")
     assert not commit.disabled
     assert commit.proto.type == "primary"
-    assert "Reconciliation review complete — V2 found no business blockers." in {
+    assert "Reconciliation review complete — no business blockers found." in {
         element.value for element in app.success
     }
 
@@ -2997,7 +2997,7 @@ def test_retired_v2_direct_statement_commit_access_is_archived(
     assert next(
         button for button in app.button if button.label == "Commit Statement"
     ).proto.type == "secondary"
-    assert "Reconciliation V2 review" not in {
+    assert "Reconciliation review" not in {
         element.value for element in app.subheader
     }
 

@@ -546,7 +546,7 @@ _render_tracking_selection(st.session_state["eligible"])
 
 @pytest.mark.parametrize("source,ids,selected,base_quantity,selected_quantity,base_amount,selected_amount,expected", [
     ("Current period", ("NORMAL", "NORMAL"), (), 3, 0, "18.00", "0.00", "RM 18.00"),
-    ("Selected To Ship orders", ("CARRY", "CARRY"), ("CARRY",), 0, 5, "0.00", "24.01", "RM 24.01"),
+    ("Selected pending shipment orders", ("CARRY", "CARRY"), ("CARRY",), 0, 5, "0.00", "24.01", "RM 24.01"),
 ])
 def test_confirmation_totals_count_unique_orders_and_keep_exact_amounts(
     source, ids, selected, base_quantity, selected_quantity, base_amount, selected_amount, expected,
@@ -577,7 +577,7 @@ def test_export_history_keeps_selected_batch_and_shows_frozen_order_and_product_
          "quantity": qty, "amount": Decimal(amount)}
         for batch_id, source, qty, amount in (
             ("newer", "Current period", 3, "12.00"),
-            ("older", "To Ship carry-over", 2, "13.00"),
+            ("older", "Pending shipment carry-over", 2, "13.00"),
         )
     ]
     def order_rows(_repository, batch):
@@ -681,3 +681,13 @@ _render_current_period_pos(None, st.session_state['view'], st.session_state['dat
     app.run()
     assert not app.exception and app.dataframe[0].value['Amount'].sum() == 13.0
     assert Decimal(json.loads(files['Export as JSON File'])['execution_summary']['amount']) == Decimal('13.00')
+
+def test_pending_payment_and_to_ship_share_tracking_metric_and_exported_cancel_is_visible():
+    from src.invoice_app.ui.cross_platform_product_summary import _tracking_status
+    for status in ("UNPAID", "TO_SHIP"):
+        assert _tracking_status({"batch_id": None, "decision": "ACCEPTED",
+                                 "canonical_status": status, "order_id": "1"}, set()) == "Awaiting shipment"
+    assert _tracking_status({"batch_id": "BATCH", "decision": "REVIEW",
+                             "canonical_status": "CANCELLED", "order_id": "2"}, set()) == "Review required"
+    assert _tracking_status({"batch_id": None, "decision": "ACCEPTED",
+                             "canonical_status": "TO_SHIP", "order_id": "3"}, set(), {"3"}) == "Review required"

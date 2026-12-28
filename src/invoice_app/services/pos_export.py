@@ -28,7 +28,7 @@ from src.invoice_app.services.cross_platform_product_summary import (
     _full_order_current_reporting_items_from_snapshot,
 )
 from src.invoice_app.services.market_context import SHOPEE_MY
-from src.invoice_app.services.pos_to_ship_evidence import STAGE, item_facts_digest, refund_signals
+from src.invoice_app.services.pos_to_ship_evidence import STAGE, canonical_status, item_facts_digest, refund_signals
 from src.invoice_app.repositories.shopee_full_order_current_repository import (
     FullOrderCurrentSnapshot, shipment_stage,
 )
@@ -98,6 +98,15 @@ class PosExportView:
         return tuple(sorted({order.order_created_date for order in self.current.orders}))
 
     @property
+    def historical_review(self) -> frozenset[str]:
+        """An unapproved historical tracked identity needs prior POS bill verification."""
+        return frozenset(
+            row["order_id"] for row in self.trackers
+            if row.get("batch_id") is None and row["order_created_date"] <= store.POS_HISTORICAL_CUTOFF
+            and (store.MARKET, row["order_id"]) not in self.cutover_eligible
+        )
+
+    @property
     def selectable(self) -> frozenset[str]:
         current_items = self.current.items_by_identity()
         shipped = {
@@ -157,8 +166,8 @@ def pos_history(repository):
         return store.rows(connection, """
             SELECT batch_id, created_at, from_date, to_date,
                    CASE WHEN selected_quantity = 0 THEN 'Current period'
-                        WHEN base_quantity = 0 THEN 'To Ship carry-over'
-                        ELSE 'Current period + To Ship carry-over' END AS source,
+                        WHEN base_quantity = 0 THEN 'Pending shipment carry-over'
+                        ELSE 'Current period + Pending shipment carry-over' END AS source,
                    base_quantity + selected_quantity AS quantity,
                    base_amount + selected_amount AS amount
             FROM pos_export_batches WHERE market = :market
@@ -223,10 +232,17 @@ def ordinary_product_summary(view, date_range):
     if date_range:
         start, end = date_range
         tracked = {row["order_id"] for row in view.trackers}
+        # A disputed cancellation must not generate a fresh POS sales export,
+        # even if immutable Current shipment facts could not safely advance.
+        held_identities = {
+            row["order_id"] for row in view.holds
+            if row.get("pending_registration") or canonical_status(row["raw_status"]) == "CANCELLED"
+        }
         identities = {
             order.order_id for order in view.current.orders
             if order.market == store.MARKET and start <= order.order_created_date <= end
-            and shipment_stage(order.order_status) and order.order_id not in tracked
+            and shipment_stage(order.order_status)
+            and order.order_id not in (tracked | held_identities)
         }
     return _summary(view, identities, date_range)
 

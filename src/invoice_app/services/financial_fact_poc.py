@@ -220,7 +220,7 @@ def build_fact_report(snapshot, filters, *, matching_fee_orders=None, breakdown=
     from src.invoice_app.services.shopee_analysis import (
         AnalysisDateBasis, ShopeeAnalysisComponentTotal, ShopeeAnalysisOrderRow,
         ShopeeAnalysisPresentation, _aggregate_products,
-        _is_eligible_status, _item_identity, _reconciliation,
+        _is_eligible_analysis_order, _item_identity, _reconciliation,
     )
     from src.invoice_app.services.market_context import SHOPEE_MY, SHOPEE_SG
     from src.invoice_app.utils.monetary import currency_symbol
@@ -247,7 +247,9 @@ def build_fact_report(snapshot, filters, *, matching_fee_orders=None, breakdown=
             raise RuntimeError('Fact order market or identity mismatch')
         order = orders[fact.order_id]
         state = OrderFinancialProjectionState(fact.settlement_state)
-        if not _is_eligible_status(order.order_status): continue
+        if not _is_eligible_analysis_order(
+            order.order_status, filters.date_basis, state, fact.released_amount,
+        ): continue
         if filters.date_basis is AnalysisDateBasis.ORDER_CREATED:
             if not filters.from_date <= fact.order_created_date <= filters.to_date: continue
         elif state is not OrderFinancialProjectionState.AVAILABLE or fact.payout_completed_date is None or not filters.from_date <= fact.payout_completed_date <= filters.to_date:

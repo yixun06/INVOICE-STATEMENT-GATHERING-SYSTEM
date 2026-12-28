@@ -4256,12 +4256,12 @@ def _render_review_and_commit_step() -> None:
         and not _statement_review_stale()
     ):
         st.success(
-            "Reconciliation review complete — V2 found no business blockers.",
+            "Reconciliation review complete — no business blockers found.",
             icon=":material/check_circle:",
         )
         if not review.commit_ready:
             st.info(
-                "Formal V2 Statement persistence is not available in this phase. "
+                "Formal Statement persistence is not available in this phase. "
                 "No row-to-item allocation has been invented for GROUP evidence.",
                 icon=":material/info:",
             )
@@ -4918,7 +4918,7 @@ def _render_statement_review_content(
     batch = review.reconciliation_v2
     if batch is None:
         return
-    st.subheader("Reconciliation V2 review")
+    st.subheader("Reconciliation review")
     stale_reason = st.session_state.get("weekly_statement_review_stale_reason")
     if stale_reason:
         st.warning(str(stale_reason), icon=":material/refresh:")

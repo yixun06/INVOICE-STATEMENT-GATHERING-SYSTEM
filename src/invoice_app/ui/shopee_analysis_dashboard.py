@@ -107,7 +107,7 @@ def render_shopee_analysis_dashboard(snapshot: ShopeeAnalysisSnapshot, detail_lo
 
     presentation = snapshot.presentation
     derived = _snapshot_derived(snapshot)
-    st.title(f"{presentation.market_label} - Analysis V2")
+    st.title(f"{presentation.market_label} - Analysis")
     st.caption(
         "Canonical Full Order product facts and committed Statement settlement evidence. "
         "Adjustments remain independent from released amount."
@@ -191,8 +191,10 @@ def _render_filters(snapshot: ShopeeAnalysisSnapshot, derived: dict | None = Non
             )
         with audience_controls[1]:
             selected_statuses = st.multiselect(
-                "Order status", _derived_value(derived, "statuses", lambda: available_statuses(snapshot)), placeholder="All eligible statuses",
-                key=f"{presentation.market_label}_analysis_statuses",
+                "Order status", _derived_value(derived, "statuses_" + basis.name,
+                                               lambda: available_statuses(snapshot, basis)),
+                placeholder="All eligible statuses",
+                key=f"{presentation.market_label}_analysis_statuses_{basis.name}",
             )
         with st.expander("More filters"):
             first, second, third = st.columns(3)
