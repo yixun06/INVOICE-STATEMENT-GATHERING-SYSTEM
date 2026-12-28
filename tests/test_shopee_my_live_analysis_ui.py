@@ -16,7 +16,7 @@ def test_my_analysis_v2_renders_the_shared_dashboard_with_canonical_snapshot():
     app.run(timeout=20)
 
     assert app.exception == []
-    assert [title.value for title in app.title] == ["Shopee MY - Analysis V2"]
+    assert [title.value for title in app.title] == ["Shopee MY - Analysis"]
     assert next(control for control in app.get("button_group") if control.label == "Analysis workspace").options == [
         "Overview", "Product Analysis", "Financial & Reconciliation",
     ]
@@ -102,7 +102,7 @@ def test_shared_renderer_uses_sg_currency_without_a_market_specific_ui_copy():
     app.run(timeout=20)
 
     assert app.exception == []
-    assert [title.value for title in app.title] == ["Shopee SG - Analysis V2"]
+    assert [title.value for title in app.title] == ["Shopee SG - Analysis"]
     assert streamlit_currency_format("SGD") == "S$ %,.2f"
     renderer = (Path(__file__).resolve().parents[1] / "src/invoice_app/ui/shopee_analysis_dashboard.py").read_text(encoding="utf-8")
     assert "currency = report.presentation.currency_code" in renderer

@@ -45,6 +45,7 @@ def canonical_status(value: str) -> str:
 
 STAGE = {"UNPAID": -1, "TO_SHIP": 0, "SHIPPED": 1, "DELIVERED": 2,
          "ORDER_RECEIVED": 3, "COMPLETED": 4}
+PENDING_STATUSES = frozenset({"UNPAID", "TO_SHIP"})
 
 
 @dataclass(frozen=True)
@@ -250,8 +251,6 @@ def observation_decision(current, status, evidence, facts, refunds):
         ):
             return ObservationDecision("STALE", "Order already has a later lifecycle status")
         return _review("An earlier shipment status has conflicting evidence")
-    if status == "CANCELLED" and (events["shipped_at"] or (prior_stage or 0) > 0):
-        return _review("Cancellation after shipment requires POS review")
     if evidence.issue or status == "UNKNOWN":
         return _review(evidence.issue or "Unrecognized order status", recoverable=True)
 
@@ -278,6 +277,20 @@ def observation_decision(current, status, evidence, facts, refunds):
         or (status == "CANCELLED" and (events["delivered_at"] or events["completed_at"]))
     ):
         return _review("Lifecycle status conflicts with the observed events", recoverable=True)
+
+    # A verified post-shipment cancellation updates status only; immutable
+    # shipped item facts and the original observation remain. POS still needs
+    # manual review (including if an older export has already been generated).
+    if status == "CANCELLED" and (events["shipped_at"] or (prior_stage or 0) > 0):
+        if not current or not (prior_stage or 0) > 0 or facts != current["item_facts_sha256"]:
+            return _review("Cancellation after shipment requires POS review: locked item facts or prior shipment differ")
+        prior_shipped = recorded_event(current, "shipped_at")
+        if any(value and _before(cancelled, value) for value in (prior_shipped, events["shipped_at"])):
+            return _review("Cancellation after shipment requires POS review: cancellation precedes shipment")
+        if any(value and (previous := recorded_event(current, name)) and not event_matches(value, previous)
+               for name, value in events.items()):
+            return _review("Cancellation after shipment requires POS review: conflicting event evidence")
+        return _review("Cancellation after shipment requires POS review", blocks_current=False)
 
     # Keep the existing Current import rules for valid refund evidence. It is
     # still a POS hold and cannot clear itself on a later workbook.

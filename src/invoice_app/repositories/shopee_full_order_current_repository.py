@@ -314,7 +314,7 @@ def shipment_stage(value: str) -> int:
     return _SHIPPED_STAGE.get(_order_status_key(value), 0)
 
 
-_PRE_SHIPMENT_STATUSES = frozenset({"to ship", "cancelled", "canceled"})
+_PRE_SHIPMENT_STATUSES = frozenset({"unpaid", "to pay", "to ship", "cancel", "cancelled", "canceled"})
 
 
 def _item_product_identity(item: FullOrderCurrentItem) -> tuple[str, ...]:
@@ -356,7 +356,8 @@ def _my_pre_shipment_mappings(
 
 
 def _plan_sync(
-    batch: FullOrderCurrentBatch, before: FullOrderCurrentSnapshot, *, missing_only: bool = False
+    batch: FullOrderCurrentBatch, before: FullOrderCurrentSnapshot, *, missing_only: bool = False,
+    verified_cancellations: frozenset[str] = frozenset(),
 ) -> tuple[FullOrderSyncResult, FullOrderCurrentSnapshot]:
     if not batch.syncable:
         raise HistoricalInvoiceStorageError(
@@ -386,10 +387,21 @@ def _plan_sync(
         )
         incoming_status = _order_status_key(order.order_status)
         reasons = ()
-        if existing is not None and (current_stage := shipment_stage(existing.order_status)):
+        if existing is not None and order.order_id in verified_cancellations:
+            # Only the MY evidence-aware import may authorize this narrow
+            # transition. Preserve the original locked item rows byte-for-byte,
+            # including when a later workbook repeats the cancelled status.
+            status = (FullOrderSyncStatus.UNCHANGED
+                      if existing.order_status == order.order_status else FullOrderSyncStatus.STATUS_ONLY)
+            reasons = ("Cancellation after shipment requires POS review.",)
+        elif existing is not None and (current_stage := shipment_stage(existing.order_status)):
             status, reasons = _review_shipped_order(
                 existing, order, current_stage, incoming_status, stored_items, incoming_items
             )
+        elif (existing is not None and incoming_status in {"unpaid", "to pay"}
+              and _order_status_key(existing.order_status) in {"to ship", "cancel", "cancelled", "canceled"}):
+            status = FullOrderSyncStatus.CONFLICT
+            reasons = ("A later order status is already recorded.",)
         elif incoming_status not in _PRE_SHIPMENT_STATUSES and not shipment_stage(order.order_status):
             status = FullOrderSyncStatus.CONFLICT
             reasons = ("Unrecognized order status; shipment eligibility requires manual review.",)

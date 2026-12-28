@@ -179,7 +179,7 @@ def test_sg_ui_reuses_the_shared_renderer_with_sgd_controls_and_search_first_ins
     app.run(timeout=20)
 
     assert app.exception == []
-    assert [title.value for title in app.title] == ["Shopee SG - Analysis V2"]
+    assert [title.value for title in app.title] == ["Shopee SG - Analysis"]
     assert any(element.label == "Date basis" for element in app.selectbox)
     next(control for control in app.get("button_group") if control.label == "Analysis workspace").set_value("Financial & Reconciliation").run(timeout=20)
     assert any(element.label == "Search Order ID..." for element in app.text_input)

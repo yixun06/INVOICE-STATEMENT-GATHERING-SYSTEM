@@ -218,10 +218,10 @@ def _render_shopee_my_pos(date_range_col, all_dates):
         )
     _render_current_period_pos(repository, view, date_range)
 
-    st.subheader("To Ship Order Tracking")
+    st.subheader("Pending Shipment Order Tracking")
     st.caption("All dates. Export selected shipped orders in a separate POS batch.")
     selectable = view.selectable
-    _render_tracking_dashboard(view.trackers, selectable)
+    _render_tracking_dashboard(view.trackers, selectable, view.historical_review)
     selected = _render_tracking_selection(selectable)
     try:
         plan = prepare_pos_export(view, None, selected)
@@ -232,9 +232,9 @@ def _render_shopee_my_pos(date_range_col, all_dates):
             f"Selected · {len(plan.selected):,} orders · {plan.selected_quantity:,} units · "
             f"{format_currency(plan.selected_amount, 'MYR')}"
         )
-        if st.button("Export Selected To Ship as JSON", type="primary", disabled=not plan.selected):
+        if st.button("Export Selected Pending Orders as JSON", type="primary", disabled=not plan.selected):
             _confirm_pos_dialog(repository, plan, new_pos_request())
-    _render_tracking_table(view.trackers, selectable)
+    _render_tracking_table(view.trackers, selectable, view.historical_review)
     if view.holds:
         with st.expander(f"Other orders requiring review ({len(view.holds)})"):
             st.dataframe([
@@ -258,7 +258,7 @@ def _render_current_period_pos(repository, view, date_range):
         st.info("No committed shipped orders match the selected dates.")
         return
     _render_product_table(frame, "MYR")
-    st.caption("Ordinary sales report · Verify existing POS bills before entering a downloaded report. Tracked To Ship orders are excluded.")
+    st.caption("Ordinary sales report · Verify existing POS bills before entering a downloaded report. Orders tracked as Unpaid or To Ship are permanently excluded.")
     with st.container(horizontal=True):
         st.download_button(
             "Export as JSON File", export_cross_platform_compact_barcode_json(summary),
@@ -289,19 +289,21 @@ def _render_tracking_selection(selectable):
     return st.multiselect("Select eligible orders", options, key=key, disabled=not options)
 
 
-def _tracking_status(row, selectable):
+def _tracking_status(row, selectable, historical_review=frozenset()):
     if row["batch_id"] is not None:
-        return "Exported"
+        return "Review required" if row["decision"] == "REVIEW" or row["canonical_status"] == "CANCELLED" else "Exported"
+    if row["order_id"] in historical_review:
+        return "Review required"
     if row["order_id"] in selectable:
         return "Ready for export"
     if row["decision"] != "ACCEPTED":
         return "Review required"
     return {"CANCELLED": "Cancelled", "TO_SHIP": "Awaiting shipment",
-            "UNPAID": "Unpaid"}.get(row["canonical_status"], "Review required")
+            "UNPAID": "Awaiting shipment"}.get(row["canonical_status"], "Review required")
 
 
-def _render_tracking_dashboard(trackers, selectable):
-    counts = Counter(_tracking_status(row, selectable) for row in trackers)
+def _render_tracking_dashboard(trackers, selectable, historical_review=frozenset()):
+    counts = Counter(_tracking_status(row, selectable, historical_review) for row in trackers)
     columns = st.columns(4, gap="small")
     for column, label, status in zip(
         columns,
@@ -309,11 +311,13 @@ def _render_tracking_dashboard(trackers, selectable):
         ("Ready for export", "Awaiting shipment", "Cancelled", "Review required"),
     ):
         column.metric(label, counts[status], border=True)
-    st.caption(f"Exported tracked orders · {counts['Exported']:,} · See Export History below")
+    exported_count = sum(row["batch_id"] is not None for row in trackers)
+    st.caption(f"Exported tracked orders · {exported_count:,} · See Export History below")
 
 
-def _render_tracking_table(trackers, selectable):
-    pending = [row for row in trackers if row["batch_id"] is None]
+def _render_tracking_table(trackers, selectable, historical_review=frozenset()):
+    pending = [row for row in trackers if row["batch_id"] is None
+               or _tracking_status(row, selectable, historical_review) == "Review required"]
     if not pending:
         st.info("No pending tracked orders.")
         return
@@ -321,13 +325,20 @@ def _render_tracking_table(trackers, selectable):
     st.dataframe([
         {
             "Order ID": row["order_id"],
-            "POS Status": _tracking_status(row, selectable),
+            "POS Status": (
+                "Exported — review required" if row["batch_id"] is not None
+                else _tracking_status(row, selectable, historical_review)
+            ),
             "Previous Status": row["previous_status"],
             "Current Status": row["raw_status"],
             "Order Date": row["order_created_date"],
             "Qty": row["quantity"],
             "Sales Amount": _as_number(row["sales_amount"]) if row["sales_amount"] is not None else None,
-            "Review": row["reason"],
+            "Review": " · ".join(filter(None, (
+                row["reason"],
+                "Historical POS entry requires verification"
+                if row["order_id"] in historical_review else None,
+            ))),
         }
         for row in sorted(pending, key=lambda row: row["order_id"] not in selectable)
     ], hide_index=True, height=min(330, 38 + 35 * len(pending)), column_config={
@@ -341,7 +352,7 @@ def _render_tracking_table(trackers, selectable):
 
 def _confirmation_rows(plan):
     return [{
-        "Source": "Selected To Ship orders" if plan.selected else "Current period",
+        "Source": "Selected pending shipment orders" if plan.selected else "Current period",
         "Orders": len({row.order_id for row in plan.summary.source_items}),
         "Qty": plan.base_quantity + plan.selected_quantity,
         "Sales subtotal": format_currency(plan.base_amount + plan.selected_amount, plan.summary.currency_code),
@@ -351,7 +362,7 @@ def _confirmation_rows(plan):
 @st.dialog("Confirm POS export", width="medium")
 def _confirm_pos_dialog(repository, plan, request_id):
     if plan.selected:
-        st.write("Generate a separate JSON export for these selected To Ship orders.")
+        st.write("Generate a separate JSON export for these selected pending shipment orders.")
     else:
         st.write("Generate JSON and Compact Barcode PDF files for the current-period orders.")
     st.dataframe(_confirmation_rows(plan), hide_index=True, column_config={
@@ -437,7 +448,7 @@ def _render_pos_history_details(orders, snapshot, chosen):
             {"Order ID": row["order_id"], "POS Status": "Exported",
              "Status at Export": status_by_order.get(row["order_id"]),
              "Order Date": row["order_created_date"],
-             "Source": "To Ship carry-over" if row["selected"] else "Current period",
+             "Source": "Pending shipment carry-over" if row["selected"] else "Current period",
              "Qty": row["quantity"], "Sales Amount": _as_number(row["sales_amount"])}
             for row in orders
         ], hide_index=True, height=min(330, 38 + 35 * len(orders)), column_config={

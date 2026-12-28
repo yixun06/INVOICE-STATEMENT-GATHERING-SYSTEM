@@ -346,13 +346,19 @@ def product_options(snapshot: ShopeeAnalysisSnapshot) -> tuple[AnalysisProductOp
 
 
 @perf.timed("available_statuses")
-def available_statuses(snapshot: ShopeeAnalysisSnapshot) -> tuple[str, ...]:
+def available_statuses(snapshot: ShopeeAnalysisSnapshot,
+                       date_basis: AnalysisDateBasis = AnalysisDateBasis.ORDER_CREATED) -> tuple[str, ...]:
     from src.invoice_app.services.financial_fact_poc import FactSnapshot
-    rows = snapshot.current.orders if isinstance(snapshot, FactSnapshot) else snapshot.projections
+    if isinstance(snapshot, FactSnapshot):
+        statuses = {row.order_id: row.order_status for row in snapshot.current.orders}
+        records = ((statuses.get(row.order_id, ""), row.settlement_state, row.released_amount)
+                   for row in snapshot.facts)
+    else:
+        records = ((row.order_status, row.settlement_state, row.released_amount)
+                   for row in snapshot.projections)
     return tuple(sorted({
-        row.order_status
-        for row in rows
-        if row.order_status and _is_eligible_status(row.order_status)
+        status for status, state, released in records
+        if status and _is_eligible_analysis_order(status, date_basis, state, released)
     }))
 
 
@@ -381,7 +387,10 @@ def build_shopee_analysis(
     selected_items: list[FullOrderCurrentItem] = []
     for projection in sorted(snapshot.projections, key=lambda value: value.order_id):
         order_id = _text(projection.order_id)
-        if not _is_eligible_status(projection.order_status):
+        if not _is_eligible_analysis_order(
+            projection.order_status, filters.date_basis, projection.settlement_state,
+            projection.released_amount,
+        ):
             continue
         if not _matches_date(projection, filters):
             continue
@@ -465,7 +474,23 @@ def _matches_date(projection: OrderFinancialProjection, filters: ShopeeAnalysisF
 def _is_eligible_status(status: str) -> bool:
     """Reuse the approved Full Order reporting exclusions without Invoice layouts."""
 
-    return " ".join(_text(status).split()).casefold() not in {"to ship", "cancelled"}
+    return " ".join(_text(status).split()).casefold() not in {
+        "unpaid", "to pay", "to ship", "cancel", "cancelled", "canceled",
+    }
+
+
+def _is_eligible_analysis_order(status, date_basis, settlement_state, released_amount) -> bool:
+    if _is_eligible_status(status):
+        return True
+    # Order-created sales exclude unshipped and cancelled orders. However,
+    # a cancellation occurring after payout cannot erase an authoritative
+    # Statement release from the Payout Date reconciliation cohort.
+    return (
+        date_basis is AnalysisDateBasis.PAYOUT
+        and " ".join(_text(status).split()).casefold() in {"cancel", "cancelled", "canceled"}
+        and settlement_state == OrderFinancialProjectionState.AVAILABLE
+        and released_amount is not None
+    )
 
 
 def _item_identity(item: FullOrderCurrentItem) -> tuple[str, str, str, str, str, Decimal]:

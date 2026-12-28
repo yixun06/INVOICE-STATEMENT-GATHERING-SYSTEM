@@ -145,16 +145,22 @@ class PostgresFullOrderCurrentRepository:
     def _plan_with_pos_tracking(connection, batch, evidence, before):
         from src.invoice_app.repositories import pos_to_ship_store as tracking
 
-        retained = tracking.retained_statuses(connection, batch, evidence, before)
+        verified_cancellations = set()
+        retained = tracking.retained_statuses(
+            connection, batch, evidence, before, verified_cancellations=verified_cancellations,
+        )
         batch = _preserve_pos_item_order(batch, before)
         if not retained:
-            return _plan_sync(batch, before)
+            return _plan_sync(batch, before, verified_cancellations=frozenset(verified_cancellations))
         active = replace(
             batch,
             orders=tuple(order for order in batch.orders if order.order_id not in retained),
             items=tuple(item for item in batch.items if item.order_id not in retained),
         )
-        result, planned = _plan_sync(active, before) if active.orders else (FullOrderSyncResult(()), before)
+        result, planned = (
+            _plan_sync(active, before, verified_cancellations=frozenset(verified_cancellations))
+            if active.orders else (FullOrderSyncResult(()), before)
+        )
         by_id = {decision.order_id: decision for decision in result.decisions}
         stored = {order.order_id: order.order_status for order in before.orders}
         for order in batch.orders:

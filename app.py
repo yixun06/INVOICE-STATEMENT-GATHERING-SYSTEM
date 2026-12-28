@@ -8,7 +8,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from src.invoice_app.config import APP_TITLE
+from src.invoice_app.config import APP_TITLE, APP_RELEASE
 from src.invoice_app.services.auth_service import authenticate
 from src.invoice_app.services.product_price_master import (
     ProductPriceMaster,
@@ -509,7 +509,7 @@ def show_manual_review_metric(review_count: int | str, scope: str, *, help: str 
 
 def show_login() -> None:
     st.title("InvoiceGather")
-    st.caption("ZENXIN invoice operations")
+    st.caption(f"ZENXIN invoice operations · {APP_RELEASE}")
     with st.container(border=True):
         st.subheader("Sign in")
         with st.form("login_form", border=False):
@@ -903,6 +903,7 @@ def show_sidebar(pdf_count: int) -> str:
 
         st.html(
             '<p class="sidebar-footnote">'
+            f"{APP_RELEASE}<br>"
             "Refresh, logout, or session end can clear unexported batch data."
             "</p>"
         )

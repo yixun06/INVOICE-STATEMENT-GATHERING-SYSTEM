@@ -180,7 +180,7 @@ def test_xlsx_preview_and_commit_use_the_same_shipment_policy(repo):
     )
 
 
-@pytest.mark.parametrize("unknown", ["Completed with adjustments", "To Pay", "Unknown", ""])
+@pytest.mark.parametrize("unknown", ["Completed with adjustments", "Unknown", ""])
 def test_unknown_source_status_is_held_without_a_shipment_lock(repo, unknown):
     batch = _batch(status=unknown)
     result = repo.classify(batch)
@@ -195,6 +195,17 @@ def test_unknown_source_status_is_held_without_a_shipment_lock(repo, unknown):
     shipment = _batch(status="Completed", subtotal="5.00")
     assert repo.sync(shipment).updated_count == 1
     assert repo.read_snapshot().items == shipment.items
+
+
+@pytest.mark.parametrize("pending_status", ["Unpaid", "To Pay"])
+def test_pending_payment_is_a_recognized_pre_shipment_state_without_regression(repo, pending_status):
+    waiting = _batch(status=pending_status)
+    assert repo.sync(waiting).new_count == 1
+    assert repo.read_snapshot().orders[0].order_status == pending_status
+    assert repo.sync(_batch(status="To Ship")).updated_count == 1
+    before = repo.read_snapshot()
+    assert repo.sync(waiting).conflicts
+    assert repo.read_snapshot() == before
 
 
 def test_pre_shipment_reorder_keeps_mapping_by_product_not_index(repo):

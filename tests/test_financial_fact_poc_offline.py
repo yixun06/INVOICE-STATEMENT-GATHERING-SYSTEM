@@ -118,3 +118,32 @@ def test_fact_report_preserves_existing_financial_results(market, currency, plat
         for f in fields(a):
             if f.name not in ('component_totals','financial_components'):
                 assert getattr(a,f.name) == getattr(b,f.name), f.name
+
+@pytest.mark.parametrize("status", ["Unpaid", "To Ship", "Cancelled"])
+def test_fact_and_canonical_analysis_share_pending_and_cancelled_sale_eligibility(status):
+    from dataclasses import replace
+    from tests.test_shopee_my_live_analysis import _snapshot
+    from src.invoice_app.services.shopee_analysis import (
+        AnalysisDateBasis, ShopeeAnalysisFilters, available_statuses, build_shopee_analysis,
+    )
+    source = _snapshot(include_statement=status == "Cancelled")
+    projection = replace(source.projections[0], order_status=status, adjustment_events=(),
+                         adjustment_total=Decimal("0"))
+    source = replace(source, projections=(projection,), current=replace(
+        source.current, orders=(replace(source.current.orders[0], order_status=status),)))
+    fact = FactSnapshot(source.market, source.current, (fact_from_projection(projection),), (), (), 1)
+    for basis in AnalysisDateBasis:
+        filters = ShopeeAnalysisFilters(basis, date(2026, 10, 1), date(2026, 10, 31))
+        canonical = build_shopee_analysis(source, filters)
+        actual = build_fact_report(fact, filters)
+        assert actual.total_orders == canonical.total_orders
+        assert actual.released_amount == canonical.released_amount
+        assert actual.product_sales == canonical.product_sales
+        assert actual.reconciliation_difference == canonical.reconciliation_difference
+        assert available_statuses(fact, basis) == available_statuses(source, basis)
+        if status == "Cancelled" and basis is AnalysisDateBasis.PAYOUT:
+            assert actual.released_amount == Decimal("85")
+            assert actual.total_orders == 1
+        else:
+            assert actual.total_orders == 0
+            assert actual.missing_statement_orders == 0

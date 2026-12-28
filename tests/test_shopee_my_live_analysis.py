@@ -194,17 +194,30 @@ def test_payout_date_status_and_empty_selection_use_one_canonical_order_set():
     assert empty_report.products == ()
 
 
-def test_cancelled_is_excluded_but_canceled_retains_the_shared_status_behavior():
+@pytest.mark.parametrize("status", ["Unpaid", "To Pay", "To Ship", "Cancelled", "Canceled", "Cancel"])
+def test_pending_cancelled_orders_are_not_default_sales_or_pending_statement(status):
+    snapshot = _snapshot(include_statement=False)
+    source = replace(snapshot, projections=(replace(snapshot.projections[0], order_status=status),))
+    report = build_shopee_analysis(source, _filters())
+    assert report.rows == ()
+    assert report.products == ()
+    assert report.missing_statement_orders == 0
+    assert available_statuses(source) == ()
+
+
+def test_cancelled_order_with_authoritative_statement_remains_in_payout_reconciliation():
     snapshot = _snapshot()
     cancelled = replace(snapshot.projections[0], order_status="Cancelled")
-    canceled = replace(snapshot.projections[0], order_status="Canceled")
-    report = build_shopee_analysis(replace(snapshot, projections=(cancelled,)), _filters())
-    retained = build_shopee_analysis(replace(snapshot, projections=(canceled,)), _filters())
-
-    assert report.rows == ()
-    assert available_statuses(replace(snapshot, projections=(cancelled,))) == ()
-    assert retained.total_orders == 1
-    assert available_statuses(replace(snapshot, projections=(canceled,))) == ("Canceled",)
+    source = replace(snapshot, projections=(cancelled,))
+    assert build_shopee_analysis(source, _filters()).rows == ()
+    payout = build_shopee_analysis(source, ShopeeAnalysisFilters(
+        AnalysisDateBasis.PAYOUT, date(2026, 10, 5), date(2026, 10, 5),
+    ))
+    assert payout.total_orders == 1
+    assert payout.rows[0].order_status == "Cancelled"
+    assert payout.rows[0].reconciliation_status is ReconciliationStatus.RECONCILED
+    assert payout.released_amount == Decimal("85.00")
+    assert available_statuses(source, AnalysisDateBasis.PAYOUT) == ("Cancelled",)
 
 
 def test_settlement_metrics_use_only_the_committed_statement_order_cohort():

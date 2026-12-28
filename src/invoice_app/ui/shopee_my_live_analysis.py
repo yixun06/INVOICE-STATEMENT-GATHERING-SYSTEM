@@ -93,7 +93,7 @@ def _session_optimized_snapshot():
 
 
 def render_shopee_my_live_analysis(snapshot: ShopeeAnalysisSnapshot | None = None) -> None:
-    """Render MY Analysis V2 without Invoice, PDF, or Google Sheets Invoice reads."""
+    """Render MY Analysis without Invoice, PDF, or Google Sheets Invoice reads."""
 
     with perf.run("MY"):
         if perf.enabled():
@@ -118,7 +118,7 @@ def render_shopee_my_live_analysis(snapshot: ShopeeAnalysisSnapshot | None = Non
             st.warning("Refresh Required: financial data changed. Reload the dashboard before viewing details.")
             return
         except (RuntimeError, SQLAlchemyError) as error:
-            st.error(f"Shopee MY Analysis V2 is unavailable: {error}")
+            st.error(f"Shopee MY Analysis is unavailable: {error}")
             return
         detail_loader = None
         if source.source_revision is not None:
@@ -140,7 +140,7 @@ def render_shopee_my_live_analysis(snapshot: ShopeeAnalysisSnapshot | None = Non
             except DashboardRefreshRequired:
                 st.warning("Refresh Required: financial data changed. Reload the dashboard before viewing details.")
             except (RuntimeError, SQLAlchemyError) as error:
-                st.error(f"Shopee MY Analysis V2 is unavailable: {error}")
+                st.error(f"Shopee MY Analysis is unavailable: {error}")
         elif detail_loader is None:
             render_shopee_analysis_dashboard(source)
         else:

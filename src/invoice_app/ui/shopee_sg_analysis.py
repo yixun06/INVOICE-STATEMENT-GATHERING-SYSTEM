@@ -118,7 +118,7 @@ def render_shopee_sg_analysis(snapshot: ShopeeAnalysisSnapshot | None = None) ->
             st.warning("Refresh Required: financial data changed. Reload the dashboard before viewing details.")
             return
         except (RuntimeError, SQLAlchemyError) as error:
-            st.error(f"Shopee SG Analysis V2 is unavailable: {error}")
+            st.error(f"Shopee SG Analysis is unavailable: {error}")
             return
         detail_loader = None
         if source.source_revision is not None:
@@ -140,7 +140,7 @@ def render_shopee_sg_analysis(snapshot: ShopeeAnalysisSnapshot | None = None) ->
             except DashboardRefreshRequired:
                 st.warning("Refresh Required: financial data changed. Reload the dashboard before viewing details.")
             except (RuntimeError, SQLAlchemyError) as error:
-                st.error(f"Shopee SG Analysis V2 is unavailable: {error}")
+                st.error(f"Shopee SG Analysis is unavailable: {error}")
         elif detail_loader is None:
             render_shopee_analysis_dashboard(source)
         else:

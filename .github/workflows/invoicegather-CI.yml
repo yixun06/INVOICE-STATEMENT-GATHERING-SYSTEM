@@ -51,4 +51,8 @@ jobs:
             tests/test_cross_platform_product_pricing.py \
             tests/test_statement_reconciliation.py \
             tests/test_shopee_statement_reconciliation_v2.py \
-            tests/test_monetary_formatting.py
+            tests/test_monetary_formatting.py \
+            tests/test_pos_to_ship_tracking.py \
+            tests/test_shopee_my_live_analysis.py \
+            tests/test_financial_fact_poc_offline.py \
+            tests/test_shopee_my_live_analysis_ui.py
