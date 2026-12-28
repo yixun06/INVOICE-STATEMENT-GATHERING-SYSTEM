@@ -40,6 +40,7 @@ from src.invoice_app.services.pos_export import (
     confirm_pos_export, ordinary_product_summary, new_pos_request, pos_history, pos_history_files,
     pos_history_orders, pos_history_snapshot, prepare_pos_export, read_pos_export_view,
 )
+from src.invoice_app.ui.full_order_review_text import display_full_order_review_reason
 from src.invoice_app.utils.monetary import format_currency, streamlit_currency_format
 
 
@@ -239,7 +240,7 @@ def _render_shopee_my_pos(date_range_col, all_dates):
         with st.expander(f"Other orders requiring review ({len(view.holds)})"):
             st.dataframe([
                 {"Order ID": row["order_id"], "Order Date": row["order_created_date"],
-                 "Status": row["raw_status"], "Review": row["reason"]}
+                 "Status": row["raw_status"], "Review": display_full_order_review_reason(row["reason"])}
                 for row in view.holds
             ], hide_index=True)
     _render_pos_history(repository)
@@ -335,8 +336,8 @@ def _render_tracking_table(trackers, selectable, historical_review=frozenset()):
             "Qty": row["quantity"],
             "Sales Amount": _as_number(row["sales_amount"]) if row["sales_amount"] is not None else None,
             "Review": " · ".join(filter(None, (
-                row["reason"],
-                "Historical POS entry requires verification"
+                display_full_order_review_reason(row["reason"]),
+                display_full_order_review_reason("Historical POS entry requires verification")
                 if row["order_id"] in historical_review else None,
             ))),
         }

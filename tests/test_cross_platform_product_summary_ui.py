@@ -1,3 +1,8 @@
+from src.invoice_app.ui.full_order_review_text import (
+    display_full_order_review_reason,
+    display_full_order_review_reasons,
+)
+
 from contextlib import nullcontext
 from datetime import date
 from decimal import Decimal
@@ -691,3 +696,34 @@ def test_pending_payment_and_to_ship_share_tracking_metric_and_exported_cancel_i
                              "canonical_status": "CANCELLED", "order_id": "2"}, set()) == "Review required"
     assert _tracking_status({"batch_id": None, "decision": "ACCEPTED",
                              "canonical_status": "TO_SHIP", "order_id": "3"}, set(), {"3"}) == "Review required"
+
+
+def test_source_dates_and_cancellation_are_readable():
+    assert display_full_order_review_reason("Event time precedes order creation") == (
+        "Event date before order creation."
+    )
+    assert display_full_order_review_reason(
+        "Event time precedes order creation. Cancellation precedes order payment"
+    ) == "Event date before order creation; cancellation before payment."
+    assert display_full_order_review_reason(
+        "Cancellation after shipment requires POS review."
+    ) == "Cancelled after shipment. Check the previous POS entry."
+
+
+def test_locked_shipment_and_refund_reasons_remain_distinct():
+    assert display_full_order_review_reasons((
+        "Item lines or product details differ from the locked shipment.",
+        "Return/refund evidence changed after shipment.",
+    )) == ("Product details differ from the saved shipment. "
+           "Return/refund status changed after shipment.")
+
+
+def test_tracking_review_labels_and_unrecognized_reasons_preserved():
+    assert display_full_order_review_reason(
+        "Return or refund evidence requires POS review"
+    ) == "Return/refund recorded. Check POS before exporting."
+    assert display_full_order_review_reason(
+        "Full Order conflict: Item lines or product details differ from the locked shipment."
+    ) == "Product details differ from the saved shipment."
+    assert display_full_order_review_reason("New rule with exact details.") == "New rule with exact details."
+    assert display_full_order_review_reason(None) == ""

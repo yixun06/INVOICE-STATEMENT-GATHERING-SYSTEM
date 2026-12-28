@@ -23,6 +23,7 @@ from src.invoice_app.services.statement_performance import measure
 
 from ..utils.monetary import format_currency
 
+from .full_order_review_text import display_full_order_review_reasons
 from .data_import_components import (
     render_authoritative_status,
     render_summary_items,
@@ -4339,7 +4340,7 @@ def _render_full_order_sync_conflicts(result: FullOrderSyncResult | None, *, com
                     if decision.status is FullOrderSyncStatus.STATUS_ONLY
                     else "Retained for review" if decision.current_status else "Not imported; review required"
                 ),
-                "Reason": " ".join(decision.review_reasons),
+                "Reason": display_full_order_review_reasons(decision.review_reasons),
             }
             for decision in result.conflicts
         ],
